@@ -46,7 +46,7 @@ func startServer(t *testing.T, modules ...string) *server {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	// These would lead to the servers of the session the tests run in.
-	for _, name := range []string{"PULSE_SERVER", "PULSE_RUNTIME_PATH", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"} {
+	for _, name := range []string{"PULSE_SERVER", "PULSE_RUNTIME_PATH", "PULSE_COOKIE", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_CORE", "WIREPLUMBER_CONFIG_DIR"} {
 		t.Setenv(name, "")
 		os.Unsetenv(name)
 	}
