@@ -354,6 +354,34 @@ func TestTee(t *testing.T) {
 	}
 }
 
+// Where a speaker that plays nothing gives nothing, the level is not to stay.
+func TestPlaybackLevel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, source := range []ggau.RecordSource{ggau.Playback, ggau.Microphone} {
+			w := ggautest.NewWorld()
+			eng := w.Engine(ggau.Config{})
+			r := record(t, eng, &sink{}, ggau.RecordConfig{Source: source})
+			clip, err := ggau.NewClip(double(count(1, 5000)), ggau.Format{SampleRate: rate, Channels: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.Microphone("").Feed(count(1, 5000))
+			eng.Play(clip)
+			w.AdvanceFrames(3000)
+			if r.Level().Peak[0] == 0 {
+				t.Errorf("source %d: no level", source)
+			}
+			time.Sleep(time.Second)
+			if got := r.Level().Peak[0]; (got == 0) != (source == ggau.Playback) {
+				t.Errorf("source %d: the level is %v a second later", source, got)
+			}
+			if err := eng.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}
+
 func TestRecordPlayback(t *testing.T) {
 	for _, channels := range []int{1, 2} {
 		w := ggautest.NewWorld()

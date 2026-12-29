@@ -55,7 +55,11 @@ type Gap struct {
 	Epoch  int // of the audio after it; see Block
 }
 
-// Recorder is a recording in progress, of a microphone or a session.
+// staleLevel is how long the level of a speaker holds when no audio comes.
+const staleLevel = 200 * time.Millisecond
+
+// Recorder is a recording in progress, of a microphone, a session or what a
+// speaker plays.
 type Recorder struct {
 	eng   *Engine
 	tap   *tap
@@ -64,6 +68,8 @@ type Recorder struct {
 	loop  bool     // it records what a speaker plays
 	level meter
 	begun atomic.Bool // the sink was started
+	born  time.Time
+	heard atomic.Int64 // when audio last came, since born
 
 	mu     sync.Mutex
 	gone   error // what ended it, other than the sink, Stop or Close
@@ -71,7 +77,7 @@ type Recorder struct {
 }
 
 func newRecorder(e *Engine, sink Sink, f Format) *Recorder {
-	r := &Recorder{eng: e}
+	r := &Recorder{eng: e, born: time.Now()}
 	r.tap = newTap(sink, f, e.syncGate())
 	r.tap.fail = func(err error) {
 		e.events.emit(SinkFailed{Recorder: r, Err: err})
@@ -167,6 +173,7 @@ func (r *Recorder) open(ctx context.Context, epoch int, uses []use, lost driver.
 // push is called from the driver's callback.
 func (r *Recorder) push(c driver.Captured, epoch int) {
 	r.level.add(c.Samples, r.tap.out.Channels)
+	r.heard.Store(int64(time.Since(r.born)))
 	r.tap.push(c, epoch)
 }
 
@@ -225,6 +232,10 @@ func (r *Recorder) discard() {
 // Level is the loudness of what is being recorded.
 func (r *Recorder) Level() Level {
 	if isClosed(r.tap.done) {
+		return Level{}
+	}
+	// On Windows nothing comes from a speaker while nothing plays.
+	if r.loop && time.Since(r.born)-time.Duration(r.heard.Load()) > staleLevel {
 		return Level{}
 	}
 	return r.level.level()
