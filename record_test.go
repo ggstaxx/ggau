@@ -410,10 +410,17 @@ func TestRecordPlayback(t *testing.T) {
 		}
 		same(t, "recording", s.samples, want)
 		// It follows the default speaker.
+		w.Advance(time.Second)
 		w.SetDefault("other")
 		w.Advance(time.Second)
 		if w.Speaker("other").Opens() == 0 {
 			t.Error("the recording stayed with the old speaker")
+		}
+		before := len(s.samples)
+		eng.Play(clip)
+		w.AdvanceFrames(9000)
+		if got := s.samples[before:]; len(got) == 0 || slices.Max(got) == 0 {
+			t.Errorf("%d samples from the new speaker, all silent", len(got))
 		}
 		if _, err := r.Stop(); err != nil {
 			t.Fatal(err)
