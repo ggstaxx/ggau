@@ -487,3 +487,60 @@ func TestSessionSetDevices(t *testing.T) {
 		t.Fatal("session did not move output")
 	}
 }
+
+// TestSessionCloseWaitsForFailedRecorderSink ensures Session.Close and
+// Engine.Close wait for a failed session recorder's sink to finish closing
+// even though SinkFailed already detached the recorder from audio capture.
+func TestSessionCloseWaitsForFailedRecorderSink(t *testing.T) {
+	for _, viaEngine := range []bool{false, true} {
+		name := "session_close"
+		if viaEngine {
+			name = "engine_close"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := ggautest.NewWorld()
+			eng := w.Engine(ggau.Config{})
+			defer eng.Close()
+			call := session(t, eng, ggau.SessionConfig{})
+
+			inClose := make(chan struct{})
+			release := make(chan struct{})
+			sk := &sink{
+				before: func(ggau.Block) error { return errBroken },
+				closing: func() error {
+					close(inClose)
+					<-release
+					return nil
+				},
+			}
+			r, err := call.Record(ctx, sk)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			w.Microphone("").Feed(constant(0.25, 480))
+			w.AdvanceFrames(480)
+			<-inClose // WriteBlock failed, r.halt() ran, sink.Close is in flight
+
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				close(release)
+			}()
+			if viaEngine {
+				if err := eng.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := call.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := sk.closed(); got != 1 {
+				t.Fatalf("sink closed %d times after Close, want 1", got)
+			}
+			if !isDone(r.Done()) {
+				t.Fatal("recorder Done not closed after Close")
+			}
+		})
+	}
+}

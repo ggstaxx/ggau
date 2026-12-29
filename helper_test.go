@@ -157,6 +157,7 @@ type sink struct {
 	closes   int
 	before   func(ggau.Block) error // runs before a block is stored
 	starting func() error
+	closing  func() error
 }
 
 func (s *sink) Start(f ggau.Format) error {
@@ -185,10 +186,14 @@ func (s *sink) WriteBlock(b ggau.Block) error {
 }
 
 func (s *sink) Close() error {
+	var err error
+	if s.closing != nil {
+		err = s.closing()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closes++
-	return nil
+	return err
 }
 
 func (s *sink) closed() int {

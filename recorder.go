@@ -79,6 +79,9 @@ func newRecorder(e *Engine, sink Sink, f Format) *Recorder {
 	}
 	r.tap.ended = func() {
 		r.halt()
+		if r.call != nil {
+			r.call.disownRec(r)
+		}
 		e.disown(r)
 	}
 	return r

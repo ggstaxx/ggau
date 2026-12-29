@@ -88,7 +88,8 @@ type Session struct {
 	duplex  driver.Duplex // link goroutine only writes
 	polled  time.Time     // link goroutine only
 	recs    cowSlice[*Recorder]
-	why     error // what ended it, once something has
+	owned   map[*Recorder]struct{} // recorders whose sinks have not finished closing yet
+	why     error                  // what ended it, once something has
 	quit    chan struct{}
 	done    chan struct{}
 	filling sync.Mutex    // held by the mixer goroutine while it adds to out
@@ -276,6 +277,10 @@ func (s *Session) add(r *Recorder, started bool) error {
 	defer s.mu.Unlock()
 	if s.why == nil && started {
 		s.recs.add(r)
+		if s.owned == nil {
+			s.owned = map[*Recorder]struct{}{}
+		}
+		s.owned[r] = struct{}{}
 	}
 	return s.why
 }
@@ -284,6 +289,12 @@ func (s *Session) remove(r *Recorder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recs.remove(r)
+}
+
+func (s *Session) disownRec(r *Recorder) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.owned, r)
 }
 
 // NewPlayer returns a paused player on the session's output, whose sound the
@@ -429,6 +440,14 @@ func (s *Session) end(why error) {
 		why = s.settle(why)
 		s.mu.Lock()
 		recs := s.recs.swap(nil)
+		var closing []*Recorder
+		if len(s.owned) > 0 {
+			closing = make([]*Recorder, 0, len(s.owned))
+			for r := range s.owned {
+				closing = append(closing, r)
+			}
+			clear(s.owned)
+		}
 		s.mu.Unlock()
 		var gone error // closing the session is a normal end for a recorder
 		if why != ErrClosed {
@@ -442,7 +461,7 @@ func (s *Session) end(why error) {
 		<-s.link.done
 		close(s.quit)
 		<-s.mixing
-		for _, r := range recs {
+		for _, r := range closing {
 			r.tap.leave()
 			r.discard()
 		}
