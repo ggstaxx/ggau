@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -79,6 +80,46 @@ func TestRecover(t *testing.T) {
 		t.Logf("%d channels: %d of %d recovered, %.3f off, %.3f without copies", ch, f.Recovered, f.Lost, a, b)
 		if a > 0.7*b {
 			t.Errorf("%.3f off, %.3f without copies", a, b)
+		}
+	}
+}
+
+// Packets of a constant bitrate are padded, with a longer header.
+func TestRecoverPadded(t *testing.T) {
+	a, b := newOpusDecoder(1), newOpusDecoder(1)
+	copies := 0
+	x, y := make([]float32, frameSize), make([]float32, frameSize)
+	for i, p := range redundant(t) {
+		p := p.Payload
+		for _, pad := range []int{-1, 0, 10, 254, 300} {
+			q := []byte{p[0] | 3, 1}
+			if pad >= 0 {
+				q[1] |= 0x40
+				n := pad
+				for ; n >= 255; n -= 254 {
+					q = append(q, 255)
+				}
+				q = append(q, byte(n))
+			}
+			q = append(q, p[1:]...)
+			q = append(q, make([]byte, max(pad, 0))...)
+			if opusRedundant(q) != opusRedundant(p) {
+				t.Fatalf("packet %d with %d bytes of padding: %v, want %v", i, pad, opusRedundant(q), opusRedundant(p))
+			}
+			if pad == 300 && opusRedundant(p) {
+				copies++
+				if a.recover(x, p) != nil || b.recover(y, q) != nil || !slices.Equal(x, y) {
+					t.Fatalf("packet %d: the copy differs when padded", i)
+				}
+			}
+		}
+	}
+	if copies == 0 {
+		t.Error("no copies")
+	}
+	for _, p := range [][]byte{{3, 0x41, 255}, {3, 0x41, 255, 255}, {3, 0x41, 5}, {3, 1}, {3, 2, 0x40}} {
+		if opusRedundant(p) {
+			t.Errorf("%v has a copy", p)
 		}
 	}
 }

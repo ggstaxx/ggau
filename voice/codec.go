@@ -143,15 +143,34 @@ func (d *opusDecoder) reset() {
 // lower quality (RFC 6716, section 4.2.4). It only looks at packets of one
 // frame of 10 or 20 ms, which calls use.
 func opusRedundant(p []byte) bool {
-	if len(p) < 3 || p[0]&3 != 0 {
+	if len(p) < 3 {
 		return false
 	}
 	switch c := p[0] >> 3; {
 	case c >= 16, c < 12 && c&3 > 1: // CELT, or a longer frame
 		return false
 	}
+	at := 1
+	switch p[0] & 3 {
+	case 1, 2:
+		return false
+	case 3: // it tells how many frames there are, and may be padded
+		if p[1]&0x3f != 1 {
+			return false
+		}
+		at = 2
+		if p[1]&0x40 != 0 {
+			for at < len(p) && p[at] == 255 {
+				at++
+			}
+			at++
+		}
+		if at >= len(p) {
+			return false
+		}
+	}
 	// A flag for sound and one for the copy, for each channel.
-	return p[1]&0x40 != 0 || p[0]&4 != 0 && p[1]&0x10 != 0
+	return p[at]&0x40 != 0 || p[0]&4 != 0 && p[at]&0x10 != 0
 }
 
 // opusDuration reads the length from the header (RFC 6716, section 3.1).
