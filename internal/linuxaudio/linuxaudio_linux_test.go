@@ -36,6 +36,10 @@ func TestNoAudio(t *testing.T) {
 	if !errors.Is(err, driver.ErrNoDevice) {
 		t.Errorf("input: %v", err)
 	}
+	_, err = b.OpenInput(ctx, driver.InputConfig{Channels: 1, Loopback: true})
+	if !errors.Is(err, driver.ErrUnsupported) {
+		t.Errorf("what is played: %v", err)
+	}
 	_, err = b.OpenDuplex(ctx, driver.DuplexConfig{OutputChannels: 1})
 	if !errors.Is(err, driver.ErrNoDevice) {
 		t.Errorf("duplex: %v", err)

@@ -29,9 +29,6 @@ func openALSA(ctx context.Context, lib *alsaLib, cfg streamConfig) (driver.Duple
 	if cfg.echo == driver.EchoRequired {
 		return nil, fmt.Errorf("%w: ALSA has no echo cancellation", driver.ErrUnsupported)
 	}
-	if cfg.in != nil && cfg.in.loopback {
-		return nil, fmt.Errorf("%w: ALSA cannot record what is played", driver.ErrUnsupported)
-	}
 	s := &alsaStream{lost: cfg.lost, echo: driver.EchoUnavailable}
 	if cfg.echo == driver.EchoOff {
 		s.echo = driver.EchoDisabled

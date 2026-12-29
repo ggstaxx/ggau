@@ -277,6 +277,9 @@ func (b *backend) open(ctx context.Context, cfg streamConfig) (driver.Duplex, er
 			return s, nil
 		}
 		if errors.Is(err, errNoServer) {
+			if cfg.in != nil && cfg.in.loopback {
+				return nil, fmt.Errorf("%w: ALSA cannot record what is played", driver.ErrUnsupported)
+			}
 			lib, err := b.useALSA()
 			if err != nil {
 				return nil, err
