@@ -630,13 +630,14 @@ func (r *Receiver) play(s *slot, extra float64) []float32 {
 	r.pass(s.seq)
 	r.head, r.fresh = s.seq+1, false
 	s.state = played
-	r.count(false, s)
 	n, err := r.dec.decode(r.mem[:maxFrame*r.ch], s.payload)
 	if err != nil {
+		r.count(false, nil) // a damaged one is no sign of copies
 		r.stats.Invalid++
 		r.cursor = s.ts + int64(s.dur)
 		return r.conceal(min(s.dur, frameSize))
 	}
+	r.count(false, s)
 	r.cursor = s.ts + int64(n)
 	// Changing the delay takes 20 ms at once, so add short packets that follow.
 	for n < frameSize {
