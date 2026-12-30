@@ -150,7 +150,7 @@ func opusRedundant(p []byte) bool {
 	case c >= 16, c < 12 && c&3 > 1: // CELT, or a longer frame
 		return false
 	}
-	at := 1
+	at, pad := 1, 0
 	switch p[0] & 3 {
 	case 1, 2:
 		return false
@@ -161,13 +161,21 @@ func opusRedundant(p []byte) bool {
 		at = 2
 		if p[1]&0x40 != 0 {
 			for at < len(p) && p[at] == 255 {
+				pad += 254
 				at++
+				if pad > len(p)-at {
+					return false
+				}
 			}
+			if at >= len(p) {
+				return false
+			}
+			pad += int(p[at])
 			at++
 		}
-		if at >= len(p) {
-			return false
-		}
+	}
+	if len(p)-at-pad < 2 {
+		return false
 	}
 	// A flag for sound and one for the copy, for each channel.
 	return p[at]&0x40 != 0 || p[0]&4 != 0 && p[at]&0x10 != 0

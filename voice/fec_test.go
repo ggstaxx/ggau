@@ -2,6 +2,7 @@ package voice
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -117,10 +118,65 @@ func TestRecoverPadded(t *testing.T) {
 	if copies == 0 {
 		t.Error("no copies")
 	}
-	for _, p := range [][]byte{{3, 0x41, 255}, {3, 0x41, 255, 255}, {3, 0x41, 5}, {3, 1}, {3, 2, 0x40}} {
+	for _, p := range [][]byte{
+		{3, 0x41, 255},
+		{3, 0x41, 255, 255},
+		{3, 0x41, 5},
+		{3, 0x41, 1, 0x40},
+		{3, 0x41, 10, 0x40},
+		{3, 0x41, 0, 0x40},
+		{3, 0x01, 0x40},
+		{3, 1},
+		{3, 2, 0x40},
+	} {
 		if opusRedundant(p) {
 			t.Errorf("%v has a copy", p)
 		}
+	}
+}
+
+type damagedCopying struct {
+	copying
+}
+
+func (c *damagedCopying) decode(dst []float32, p []byte) (int, error) {
+	if len(p) == 9 && p[8] == 0xff {
+		return 0, errors.New("damaged packet")
+	}
+	return c.copying.decode(dst, p)
+}
+
+// Damaged packets whose header bits look like a copy must not grow the delay.
+func TestDamagedPacketsDoNotGrowWait(t *testing.T) {
+	c := &damagedCopying{copying: copying{size: frameSize}}
+	r := newReceiver(ReceiverConfig{}, c)
+	buf := make([]float32, frameSize/2)
+	run := func(from, to int, corrupt bool) {
+		for k := from; k < to; k++ {
+			if !corrupt || k%10 != 3 {
+				pkt := c.packet(k, k*frameSize, false)
+				if corrupt && k%10 == 4 {
+					pkt = c.packet(k, k*frameSize, true)
+					pkt.Payload[8] = 0xff // redundant() == true, decode() fails
+				}
+				r.Push(pkt, time.Unix(0, int64(k)*20e6))
+			}
+			for range 2 {
+				if _, err := r.ReadFrames(t.Context(), buf); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	run(0, 1000, false)
+	before := r.Stats().Target
+	run(1000, 3000, true)
+	s := r.Stats()
+	if s.Invalid == 0 {
+		t.Fatal("expected invalid packets to be counted")
+	}
+	if s.Target-before > 5*time.Millisecond {
+		t.Errorf("damaged packets grew target delay from %v to %v (invalid=%d)", before, s.Target, s.Invalid)
 	}
 }
 
