@@ -69,7 +69,7 @@ type Recorder struct {
 	level meter
 	begun atomic.Bool // the sink was started
 	born  time.Time
-	heard atomic.Int64 // when audio last came, since born
+	heard atomic.Int64 // time.Since(born)+1 when audio last came; 0 before any audio
 
 	mu     sync.Mutex
 	gone   error // what ended it, other than the sink, Stop or Close
@@ -172,8 +172,18 @@ func (r *Recorder) open(ctx context.Context, epoch int, uses []use, lost driver.
 
 // push is called from the driver's callback.
 func (r *Recorder) push(c driver.Captured, epoch int) {
-	r.level.add(c.Samples, r.tap.out.Channels)
-	r.heard.Store(int64(time.Since(r.born)))
+	if len(c.Samples) > 0 {
+		if r.loop {
+			now := time.Since(r.born)
+			if h := r.heard.Load(); h != 0 && now-time.Duration(h-1) > staleLevel {
+				r.level.reset()
+			}
+			r.level.add(c.Samples, r.tap.out.Channels)
+			r.heard.Store(int64(now) + 1)
+		} else {
+			r.level.add(c.Samples, r.tap.out.Channels)
+		}
+	}
 	r.tap.push(c, epoch)
 }
 
@@ -235,8 +245,11 @@ func (r *Recorder) Level() Level {
 		return Level{}
 	}
 	// On Windows nothing comes from a speaker while nothing plays.
-	if r.loop && time.Since(r.born)-time.Duration(r.heard.Load()) > staleLevel {
-		return Level{}
+	if r.loop {
+		h := r.heard.Load()
+		if h == 0 || time.Since(r.born)-time.Duration(h-1) > staleLevel {
+			return Level{}
+		}
 	}
 	return r.level.level()
 }

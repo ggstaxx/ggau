@@ -379,6 +379,35 @@ func TestPlaybackLevel(t *testing.T) {
 				t.Error(err)
 			}
 		}
+
+		// After silence past staleLevel, resuming with a short quiet burst must
+		// neither flash the old loud peak nor mix it into the partial window.
+		w := ggautest.NewWorld()
+		eng := w.Engine(ggau.Config{})
+		r := record(t, eng, &sink{}, ggau.RecordConfig{Source: ggau.Playback})
+		loud := clip(t, double(constant(0.9, 1400)), stereo)
+		eng.Play(loud)
+		w.AdvanceFrames(1400) // 1 published 960-frame window + 440 frames in partial window
+		if got := r.Level().Peak[0]; got < 0.8 {
+			t.Fatalf("loud peak = %v, want >= 0.8", got)
+		}
+		time.Sleep(time.Second)
+		if got := r.Level().Peak[0]; got != 0 {
+			t.Fatalf("peak after silence = %v, want 0", got)
+		}
+		quiet := clip(t, double(constant(0.05, 1400)), stereo)
+		eng.Play(quiet)
+		w.AdvanceFrames(480) // shorter than one 960-frame window
+		if got := r.Level().Peak[0]; got > 0.1 {
+			t.Fatalf("old peak flashed back on short quiet resume: %v", got)
+		}
+		w.AdvanceFrames(480) // completes the 960-frame window
+		if got := r.Level().Peak[0]; got == 0 || got > 0.1 {
+			t.Fatalf("resumed quiet peak = %v, want in (0, 0.1]", got)
+		}
+		if err := eng.Close(); err != nil {
+			t.Error(err)
+		}
 	})
 }
 

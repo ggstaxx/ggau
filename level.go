@@ -71,6 +71,13 @@ func (m *meter) clear() {
 	m.out[1].Store(0)
 }
 
+// reset clears both the published level and any partial window being gathered.
+// Call only from the audio callback that calls add.
+func (m *meter) reset() {
+	m.frames, m.peak, m.sum = 0, [2]float32{}, [2]float64{}
+	m.clear()
+}
+
 func (m *meter) level() (l Level) {
 	for c := range m.out {
 		v := m.out[c].Load()
