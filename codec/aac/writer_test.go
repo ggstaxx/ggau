@@ -752,6 +752,81 @@ func TestDarwinAFInfoValidatesM4A(t *testing.T) {
 	}
 }
 
+func TestFFmpegValidatesAACOutput(t *testing.T) {
+	skipIfNoPlatformEncoder(t)
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	const frames = 48000
+	format := ggau.Format{SampleRate: 48000, Channels: 2}
+	in := sinePCM(48000, 2, frames, 440)
+
+	for _, tc := range []struct {
+		name string
+		ext  string
+		cont Container
+	}{
+		{"m4a", ".m4a", MP4},
+		{"adts", ".aac", ADTS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "out"+tc.ext)
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := NewWriter(f, As(tc.cont), Bitrate(128000))
+			if err := w.Start(format); err != nil {
+				_ = f.Close()
+				if errors.Is(err, ErrUnsupported) {
+					t.Skipf("encoder unsupported: %v", err)
+				}
+				t.Fatal(err)
+			}
+			if err := w.WriteBlock(ggau.Block{Samples: in}); err != nil {
+				_ = w.Close()
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := exec.Command(ffmpeg, "-v", "error", "-i", path, "-f", "f32le", "-")
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("ffmpeg failed: %v\nstderr: %s", err, stderr.String())
+			}
+			if stderr.Len() > 0 {
+				t.Fatalf("ffmpeg reported errors: %s", stderr.String())
+			}
+			raw := stdout.Bytes()
+			got := make([]float32, len(raw)/4)
+			for i := range got {
+				got[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
+			}
+			if tc.cont == MP4 {
+				if len(got) != frames*2 {
+					t.Fatalf("ffmpeg decoded %d samples from m4a, want %d", len(got), frames*2)
+				}
+				if snr := signalSNR(in, got, 2048*2); snr < 25 {
+					t.Fatalf("ffmpeg m4a SNR = %.1f dB, want >= 25 dB", snr)
+				}
+			} else if len(got) < frames*2 {
+				t.Fatalf("ffmpeg decoded %d samples from adts < %d", len(got), frames*2)
+			}
+		})
+	}
+}
+
 func TestHomunAACWriterRoundTrip(t *testing.T) {
 	skipIfNoPlatformEncoder(t)
 

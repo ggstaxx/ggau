@@ -365,7 +365,7 @@ call.Stats()                    // 끊긴 횟수, 버퍼 길이, 손실
 - 표의 숫자만으로 메모리나 재생 시간이 커지지 않게 한다. 소리를 담을 수 없을 만큼 작거나 파일 밖에 있는 단위가 1000개를 넘는 MP4는 거절하고, 여는 동안 ADTS 스트림에서 프레임이 아닌 데이터는 1MiB까지만 넘긴다. 파일에서는 프레임 없이 64MiB가 지나면 거기서 끝난 것으로 본다. 앞의 ID3 태그는 16개, 합쳐서 64MiB까지 읽는다.
 - 조각난 MP4(`mvex`가 있는 파일), 암호화된 파일, 도중에 형식이 바뀌는 트랙과 ADTS, 탐색할 수 없는 MP4는 읽지 않는다. 편집이 여러 개이면 시작 위치만 따른다.
 - AAC의 일부에는 나라에 따라 특허가 남아 있을 수 있다. import하지 않는 앱에는 들어가지 않는다.
-- 쓰기(`Writer`)는 `ggau.Sink`를 구현하며 OS 내장 AAC-LC 인코더로 원시 패킷을 만들고 순수 Go 묵서로 MP4(`.m4a`) 또는 ADTS(`.aac`)를 쓴다. `io.WriteSeeker`에는 기본으로 `.m4a`(4GiB 초과 시 64비트 `mdat`와 `co64`로 전환, `iTunSMPB`와 `elst`로 정확한 무공백 길이 기록)를 쓰고, 탐색할 수 없는 스트림에는 ADTS를 쓴다(`As`로 명시 가능). macOS는 `purego`로 `AudioToolbox`(`AudioConverter`)를 호출해 **확인**했고(단일 공유 콜백 + `runtime.Pinner`, `afinfo` 검증 포함), Windows는 COM으로 Media Foundation(`CLSID_AACMFTEncoder`, 44.1/48kHz)을 호출하도록 구현했으나 실기 검증은 **미확인**이다. 그 외 플랫폼(Linux, 웹 등)은 `ErrUnsupported`를 돌려준다.
+- 쓰기(`Writer`)는 `ggau.Sink`를 구현하며 OS 내장 AAC-LC 인코더로 원시 패킷을 만들고 순수 Go 묵서로 MP4(`.m4a`) 또는 ADTS(`.aac`)를 쓴다. `io.WriteSeeker`에는 기본으로 `.m4a`(4GiB 초과 시 64비트 `mdat`와 `co64`로 전환, `iTunSMPB`와 `elst`로 정확한 무공백 길이 기록)를 쓰고, 탐색할 수 없는 스트림에는 ADTS를 쓴다(`As`로 명시 가능). macOS는 `purego`로 `AudioToolbox`(`AudioConverter`)를 호출해 **확인**했고(단일 공유 콜백 + `runtime.Pinner`, `afinfo`·`ffmpeg` 검증 포함), Windows는 COM으로 Media Foundation(`CLSID_AACMFTEncoder`, 44.1/48kHz)을 호출하며 Windows CI에서 **확인**했다. 그 외 플랫폼(Linux, 웹 등)은 `ErrUnsupported`를 돌려준다.
 
 ## 8. 파형
 
