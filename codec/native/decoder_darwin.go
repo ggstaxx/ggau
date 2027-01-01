@@ -4,9 +4,11 @@ package native
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"runtime"
 	"structs"
 	"sync"
@@ -25,9 +27,9 @@ const (
 	atFlagFloat       = 1 << 0
 	atFlagPacked      = 1 << 3
 
-	extPropFileDataFormat    = 'f'<<24 | 'f'<<16 | 'm'<<8 | 't'
-	extPropClientDataFormat  = 'c'<<24 | 'f'<<16 | 'm'<<8 | 't'
-	extPropFileLengthFrames  = '#'<<24 | 'f'<<16 | 'r'<<8 | 'm'
+	extPropFileDataFormat   = 'f'<<24 | 'f'<<16 | 'm'<<8 | 't'
+	extPropClientDataFormat = 'c'<<24 | 'f'<<16 | 'm'<<8 | 't'
+	extPropFileLengthFrames = '#'<<24 | 'f'<<16 | 'r'<<8 | 'm'
 
 	atErrFileNotFound        int32 = -43
 	atErrUnsupportedFileType int32 = 't'<<24 | 'y'<<16 | 'p'<<8 | '?'
@@ -79,17 +81,17 @@ type darwinAPI struct {
 var loadDarwinAPI = sync.OnceValues(func() (*darwinAPI, error) {
 	cf, err := purego.Dlopen(frameworkCoreFoundation, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
-		return nil, fmt.Errorf("native: open CoreFoundation: %w", err)
+		return nil, unsupported("open CoreFoundation: %v", err)
 	}
 	at, err := purego.Dlopen(frameworkAudioToolbox, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
-		return nil, fmt.Errorf("native: open AudioToolbox: %w", err)
+		return nil, unsupported("open AudioToolbox: %v", err)
 	}
 	var api darwinAPI
 	bind := func(lib uintptr, fptr any, name string) error {
 		sym, err := purego.Dlsym(lib, name)
 		if err != nil {
-			return fmt.Errorf("native: symbol %s: %w", name, err)
+			return unsupported("symbol %s: %v", name, err)
 		}
 		purego.RegisterFunc(fptr, sym)
 		return nil
@@ -123,6 +125,15 @@ type callbackStream struct {
 	rs   io.ReadSeeker
 	base int64
 	size int64
+	err  error // first I/O error from rs
+}
+
+func (s *callbackStream) takeErr() error {
+	s.mu.Lock()
+	err := s.err
+	s.err = nil
+	s.mu.Unlock()
+	return err
 }
 
 var (
@@ -176,6 +187,9 @@ func onATRead(handle uintptr, pos int64, req uint32, buf unsafe.Pointer, actual 
 		return 0
 	}
 	if _, err := s.rs.Seek(s.base+pos, io.SeekStart); err != nil {
+		if s.err == nil {
+			s.err = err
+		}
 		*actual = 0
 		return atErrReadFailed
 	}
@@ -189,6 +203,9 @@ func onATRead(handle uintptr, pos int64, req uint32, buf unsafe.Pointer, actual 
 			break
 		}
 		if err != nil {
+			if s.err == nil {
+				s.err = err
+			}
 			*actual = uint32(total)
 			return atErrReadFailed
 		}
@@ -250,6 +267,7 @@ type darwinDecoder struct {
 	ext    uintptr
 	af     uintptr
 	handle uintptr
+	stream *callbackStream
 	fmt    ggau.Format
 	total  int64 // -1 if unknown
 	closed bool
@@ -259,6 +277,9 @@ func openPlatformFile(path string, _ options) (decoderBackend, error) {
 	api, err := loadDarwinAPI()
 	if err != nil {
 		return nil, err
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("native: %w", err)
 	}
 	b := []byte(path)
 	url := api.cfURLFromFS(0, &b[0], len(b), false)
@@ -271,7 +292,7 @@ func openPlatformFile(path string, _ options) (decoderBackend, error) {
 	if st := api.extOpenURL(url, &ext); st != 0 {
 		return nil, darwinErr("ExtAudioFileOpenURL", st)
 	}
-	return initDarwinDecoder(api, ext, 0, 0)
+	return initDarwinDecoder(api, ext, 0, 0, nil)
 }
 
 func openPlatformReader(r io.Reader, cfg options) (decoderBackend, error) {
@@ -287,14 +308,17 @@ func openPlatformReader(r io.Reader, cfg options) (decoderBackend, error) {
 	if rs, ok := r.(io.ReadSeeker); ok {
 		if base, err := rs.Seek(0, io.SeekCurrent); err == nil {
 			if end, err := rs.Seek(0, io.SeekEnd); err == nil && end >= base {
-				if _, err := rs.Seek(base, io.SeekStart); err == nil {
-					if end == base {
-						return nil, invalid("empty stream")
-					}
-					headLen, _ = io.ReadFull(rs, head[:min(int64(len(head)), end-base)])
-					_, _ = rs.Seek(base, io.SeekStart)
-					cs = &callbackStream{rs: rs, base: base, size: end - base}
+				if _, err := rs.Seek(base, io.SeekStart); err != nil {
+					return nil, fmt.Errorf("native: restore seek position: %w", err)
 				}
+				if end == base {
+					return nil, invalid("empty stream")
+				}
+				headLen, _ = io.ReadFull(rs, head[:min(int64(len(head)), end-base)])
+				if _, err := rs.Seek(base, io.SeekStart); err != nil {
+					return nil, fmt.Errorf("native: restore seek position: %w", err)
+				}
+				cs = &callbackStream{rs: rs, base: base, size: end - base}
 			}
 		}
 	}
@@ -324,6 +348,9 @@ func openPlatformReader(r io.Reader, cfg options) (decoderBackend, error) {
 	if st != 0 {
 		runtime.UnlockOSThread()
 		unregisterATStream(handle)
+		if ioErr := cs.takeErr(); ioErr != nil {
+			return nil, fmt.Errorf("native: read stream: %w", ioErr)
+		}
 		return nil, darwinErr("AudioFileOpenWithCallbacks", st)
 	}
 
@@ -333,12 +360,15 @@ func openPlatformReader(r io.Reader, cfg options) (decoderBackend, error) {
 	if st != 0 {
 		api.afClose(af)
 		unregisterATStream(handle)
+		if ioErr := cs.takeErr(); ioErr != nil {
+			return nil, fmt.Errorf("native: read stream: %w", ioErr)
+		}
 		return nil, darwinErr("ExtAudioFileWrapAudioFileID", st)
 	}
-	return initDarwinDecoder(api, ext, af, handle)
+	return initDarwinDecoder(api, ext, af, handle, cs)
 }
 
-func initDarwinDecoder(api *darwinAPI, ext, af, handle uintptr) (decoderBackend, error) {
+func initDarwinDecoder(api *darwinAPI, ext, af, handle uintptr, cs *callbackStream) (decoderBackend, error) {
 	disposeAll := func() {
 		if ext != 0 {
 			api.extDispose(ext)
@@ -393,23 +423,30 @@ func initDarwinDecoder(api *darwinAPI, ext, af, handle uintptr) (decoderBackend,
 		ext:    ext,
 		af:     af,
 		handle: handle,
+		stream: cs,
 		fmt:    ggau.Format{SampleRate: rate, Channels: outCh},
 		total:  totalFrames,
 	}, nil
 }
 
-func (d *darwinDecoder) format() ggau.Format       { return d.fmt }
-func (d *darwinDecoder) frames() (int64, bool)     { return max(0, d.total), d.total >= 0 }
-func (d *darwinDecoder) canSeek() bool             { return true }
+func (d *darwinDecoder) format() ggau.Format   { return d.fmt }
+func (d *darwinDecoder) frames() (int64, bool) { return max(0, d.total), d.total >= 0 }
+func (d *darwinDecoder) canSeek() bool         { return true }
 
-func (d *darwinDecoder) read(dst []float32) (int, error) {
+func (d *darwinDecoder) read(ctx context.Context, dst []float32) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return 0, ggau.ErrClosed
 	}
 	ch := d.fmt.Channels
-	wantFrames := uint32(len(dst) / ch)
+	// Cap frames per AudioToolbox call to prevent uint32 byte-size overflow and
+	// allow prompt context cancellation between chunks.
+	const maxChunkFrames = 1 << 16
+	wantFrames := min(len(dst)/ch, maxChunkFrames)
 	if wantFrames == 0 {
 		return 0, nil
 	}
@@ -421,17 +458,27 @@ func (d *darwinDecoder) read(dst []float32) (int, error) {
 	defer pinner.Unpin()
 	pinner.Pin(&dst[0])
 
-	n := wantFrames
+	n := uint32(wantFrames)
 	abl := atBufferList{
 		n: 1,
 		buf: atBuffer{
 			channels: uint32(ch),
-			size:     uint32(int(wantFrames) * ch * 4),
+			size:     uint32(wantFrames * ch * 4),
 			data:     unsafe.Pointer(&dst[0]),
 		},
 	}
 	if st := d.api.extRead(d.ext, &n, &abl); st != 0 {
+		if d.stream != nil {
+			if ioErr := d.stream.takeErr(); ioErr != nil {
+				return 0, fmt.Errorf("native: read stream: %w", ioErr)
+			}
+		}
 		return 0, darwinErr("ExtAudioFileRead", st)
+	}
+	if d.stream != nil {
+		if ioErr := d.stream.takeErr(); ioErr != nil {
+			return int(n), fmt.Errorf("native: read stream: %w", ioErr)
+		}
 	}
 	if n == 0 {
 		return 0, io.EOF
@@ -493,7 +540,7 @@ func darwinErr(call string, status int32) error {
 	case atErrUnsupportedFileType, atErrUnsupportedDataFmt:
 		return fmt.Errorf("native: AudioToolbox %s (%s): %w", call, msg, ErrUnsupported)
 	case atErrFileNotFound:
-		return fmt.Errorf("native: AudioToolbox %s (%s): %w", call, msg, ErrInvalid)
+		return fmt.Errorf("native: AudioToolbox %s (%s): %w", call, msg, os.ErrNotExist)
 	}
 	return fmt.Errorf("native: AudioToolbox %s (%s): %w", call, msg, ErrInvalid)
 }

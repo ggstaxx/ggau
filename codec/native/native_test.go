@@ -41,7 +41,10 @@ func (f *fakeBackend) frames() (int64, bool) {
 	return int64(len(f.samples) / f.fmt.Channels), true
 }
 func (f *fakeBackend) canSeek() bool { return f.seekOK }
-func (f *fakeBackend) read(dst []float32) (int, error) {
+func (f *fakeBackend) read(ctx context.Context, dst []float32) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if f.readErr != nil {
 		return 0, f.readErr
 	}
@@ -164,6 +167,29 @@ func TestReaderMockLifecycleAndSanitize(t *testing.T) {
 	if err := r.SeekFrame(ctx, 0); !errors.Is(err, ggau.ErrClosed) {
 		t.Fatalf("SeekFrame after Close: got %v", err)
 	}
+
+	// Unknown length + seek past end must not fabricate a bogus Frames() value.
+	fb2 := &fakeBackend{
+		fmt:     ggau.Format{SampleRate: 48000, Channels: 1},
+		samples: []float32{0.1, 0.2, 0.3},
+		seekOK:  true,
+		known:   false,
+	}
+	withFakeBackends(t, fb2)
+	r2, err := Open("unknown.raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	if err := r2.SeekFrame(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r2.ReadFrames(ctx, buf[:1]); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+	if n, known := r2.Frames(); known {
+		t.Fatalf("Frames became (%d, true) after seek-past-EOF on unknown stream", n)
+	}
 }
 
 func TestSniffHintAndDownmix(t *testing.T) {
@@ -277,10 +303,10 @@ func TestNativeDecodeCommonFormats(t *testing.T) {
 	skipIfNoNativeDecoder(t)
 
 	type tc struct {
-		name      string
-		rel       string
-		wantRate  int
-		wantCh    int
+		name       string
+		rel        string
+		wantRate   int
+		wantCh     int
 		darwinOnly bool
 	}
 	cases := []tc{

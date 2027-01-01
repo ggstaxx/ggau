@@ -3,10 +3,13 @@
 package native
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"runtime"
 	"structs"
 	"sync"
@@ -40,6 +43,12 @@ const (
 	mfErrUnsupportedByteStream = 0xC00D36C4
 	mfErrInvalidMediaType      = 0xC00D36B4
 	mfErrNoAudioStream         = 0xC00D36B3
+	mfErrTopoCodecNotFound     = 0xC00D5212
+
+	winErrFileNotFound = 0x80070002
+	winErrPathNotFound = 0x80070003
+
+	maxEmptyReadTicks = 64
 )
 
 var (
@@ -59,7 +68,7 @@ var (
 )
 
 var (
-	guidNull        = windows.GUID{}
+	guidNull         = windows.GUID{}
 	iidIMFAttributes = windows.GUID{Data1: 0x2cd2d921, Data2: 0xc447, Data3: 0x44a7, Data4: [8]byte{0xa1, 0x3c, 0x4a, 0xda, 0xbf, 0xc2, 0x47, 0xe3}}
 
 	mfMTMajorType          = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
@@ -95,10 +104,18 @@ func (p *propVariant) uint32Val() (uint32, bool) {
 }
 
 func (p *propVariant) uint64Val() (uint64, bool) {
-	if p.vt != vtUI8 && p.vt != vtI8 {
+	switch p.vt {
+	case vtUI8:
+		return *(*uint64)(unsafe.Pointer(&p.value[0])), true
+	case vtI8:
+		v := *(*int64)(unsafe.Pointer(&p.value[0]))
+		if v < 0 {
+			return 0, false
+		}
+		return uint64(v), true
+	default:
 		return 0, false
 	}
-	return *(*uint64)(unsafe.Pointer(&p.value[0])), true
 }
 
 func (p *propVariant) clear() {
@@ -218,7 +235,9 @@ func mfErr(call string, hr uintptr) error {
 	}
 	code := uint32(hr)
 	switch code {
-	case mfErrUnsupportedByteStream, mfErrInvalidMediaType:
+	case winErrFileNotFound, winErrPathNotFound:
+		return fmt.Errorf("native: Media Foundation %s (HRESULT 0x%08X): %w", call, code, os.ErrNotExist)
+	case mfErrUnsupportedByteStream, mfErrInvalidMediaType, mfErrTopoCodecNotFound:
 		return fmt.Errorf("native: Media Foundation %s (HRESULT 0x%08X): %w", call, code, ErrUnsupported)
 	case mfErrNoAudioStream:
 		return fmt.Errorf("native: Media Foundation %s (HRESULT 0x%08X): %w", call, code, ErrInvalid)
@@ -249,6 +268,12 @@ func (a *imfAttributes) getUINT32(key *windows.GUID) (uint32, error) {
 	var v uint32
 	r, _, _ := syscall.SyscallN(a.vtbl.GetUINT32, uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&v)))
 	return v, mfErr("IMFAttributes::GetUINT32", r)
+}
+
+func (a *imfAttributes) getGUID(key *windows.GUID) (windows.GUID, error) {
+	var v windows.GUID
+	r, _, _ := syscall.SyscallN(a.vtbl.GetGUID, uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&v)))
+	return v, mfErr("IMFAttributes::GetGUID", r)
 }
 
 func (sr *imfSourceReader) setStreamSelection(stream uint32, selected bool) error {
@@ -346,10 +371,12 @@ type winDecoder struct {
 	rawFloat  []float32
 	seeking   bool
 	seekFrame int64
+	atEOF     bool
 
-	mu     sync.Mutex
-	cmds   chan mfCmd
-	closed bool
+	cmds      chan mfCmd
+	stop      chan struct{}
+	exited    chan struct{}
+	closeOnce sync.Once
 }
 
 func (s *iStream) writeAll(data []byte) error {
@@ -391,6 +418,13 @@ func checkMFReady() error {
 func openPlatformFile(path string, _ options) (decoderBackend, error) {
 	if err := checkMFReady(); err != nil {
 		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, invalid("path is a directory")
 	}
 	return startWinDecoder(func() (*imfSourceReader, error) {
 		p, err := windows.UTF16PtrFromString(path)
@@ -455,18 +489,22 @@ func openPlatformReader(r io.Reader, cfg options) (decoderBackend, error) {
 
 func startWinDecoder(openSR func() (*imfSourceReader, error)) (decoderBackend, error) {
 	d := &winDecoder{
-		total: -1,
-		cmds:  make(chan mfCmd),
+		total:  -1,
+		cmds:   make(chan mfCmd),
+		stop:   make(chan struct{}),
+		exited: make(chan struct{}),
 	}
 	ready := make(chan error, 1)
 	go d.runThread(openSR, ready)
 	if err := <-ready; err != nil {
+		<-d.exited
 		return nil, err
 	}
 	return d, nil
 }
 
 func (d *winDecoder) runThread(openSR func() (*imfSourceReader, error), ready chan<- error) {
+	defer close(d.exited)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -505,8 +543,13 @@ func (d *winDecoder) runThread(openSR func() (*imfSourceReader, error), ready ch
 	}
 	ready <- nil
 
-	for cmd := range d.cmds {
-		cmd.done <- cmd.fn()
+	for {
+		select {
+		case <-d.stop:
+			return
+		case cmd := <-d.cmds:
+			cmd.done <- cmd.fn()
+		}
 	}
 }
 
@@ -525,7 +568,7 @@ func (d *winDecoder) configure() error {
 		return err
 	}
 
-	if err := d.refreshFormat(); err != nil {
+	if err := d.refreshFormat(true); err != nil {
 		return err
 	}
 
@@ -571,13 +614,32 @@ func (d *winDecoder) requestPCM(asFloat bool) error {
 	return d.sr.setCurrentMediaType(mfStreamFirstAudio, mt)
 }
 
-func (d *winDecoder) refreshFormat() error {
+func (d *winDecoder) refreshFormat(initial bool) error {
 	cur, err := d.sr.getCurrentMediaType(mfStreamFirstAudio)
 	if err != nil {
 		return err
 	}
 	defer mfRelease(&cur)
 	attrs := (*imfAttributes)(unsafe.Pointer(cur))
+	subtype, err := attrs.getGUID(&mfMTSubtype)
+	if err != nil {
+		return err
+	}
+	var isFloat bool
+	switch subtype {
+	case mfAudioFormatFloat:
+		if bits, berr := attrs.getUINT32(&mfMTAudioBitsPerSample); berr == nil && bits != 32 {
+			return unsupported("unsupported Media Foundation float sample width %d", bits)
+		}
+		isFloat = true
+	case mfAudioFormatPCM:
+		if bits, berr := attrs.getUINT32(&mfMTAudioBitsPerSample); berr == nil && bits != 16 {
+			return unsupported("unsupported Media Foundation PCM sample width %d", bits)
+		}
+		isFloat = false
+	default:
+		return unsupported("unexpected Media Foundation output subtype")
+	}
 	rate, err := attrs.getUINT32(&mfMTAudioSamplesPerSec)
 	if err != nil {
 		return err
@@ -589,23 +651,31 @@ func (d *winDecoder) refreshFormat() error {
 	if rate == 0 || rate > maxRate || ch < 1 || ch > 8 {
 		return unsupported("format %d Hz, %d channels", rate, ch)
 	}
-	d.inCh = int(ch)
 	outCh := min(int(ch), 2)
-	d.fmt = ggau.Format{SampleRate: int(rate), Channels: outCh}
+	newFmt := ggau.Format{SampleRate: int(rate), Channels: outCh}
+	if !initial && newFmt != d.fmt {
+		return unsupported("mid-stream format change from %d Hz/%d ch to %d Hz/%d ch",
+			d.fmt.SampleRate, d.fmt.Channels, newFmt.SampleRate, newFmt.Channels)
+	}
+	d.inCh = int(ch)
+	d.isFloat = isFloat
+	d.fmt = newFmt
 	d.mix = downmixMatrix(d.inCh)
 	return nil
 }
 
 func (d *winDecoder) do(fn func() error) error {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
+	select {
+	case <-d.stop:
 		return ggau.ErrClosed
+	default:
 	}
-	cmds := d.cmds
-	d.mu.Unlock()
 	done := make(chan error, 1)
-	cmds <- mfCmd{fn: fn, done: done}
+	select {
+	case <-d.stop:
+		return ggau.ErrClosed
+	case d.cmds <- mfCmd{fn: fn, done: done}:
+	}
 	return <-done
 }
 
@@ -613,11 +683,14 @@ func (d *winDecoder) format() ggau.Format   { return d.fmt }
 func (d *winDecoder) frames() (int64, bool) { return max(0, d.total), d.total >= 0 }
 func (d *winDecoder) canSeek() bool         { return d.seekOK }
 
-func (d *winDecoder) read(dst []float32) (int, error) {
+func (d *winDecoder) read(ctx context.Context, dst []float32) (int, error) {
 	var wrote int
 	err := d.do(func() error {
 		ch := d.fmt.Channels
 		for len(dst) >= ch {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if len(d.pending) > 0 {
 				k := copy(dst, d.pending) / ch
 				d.pending = d.pending[k*ch:]
@@ -625,7 +698,10 @@ func (d *winDecoder) read(dst []float32) (int, error) {
 				wrote += k
 				continue
 			}
-			if err := d.fillPending(); err != nil {
+			if d.atEOF {
+				return io.EOF
+			}
+			if err := d.fillPending(ctx); err != nil {
 				return err
 			}
 		}
@@ -634,31 +710,47 @@ func (d *winDecoder) read(dst []float32) (int, error) {
 	return wrote, err
 }
 
-func (d *winDecoder) fillPending() error {
+func (d *winDecoder) fillPending(ctx context.Context) error {
+	emptyTicks := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		flags, tsHns, sample, err := d.sr.readSample()
 		if err != nil {
 			mfRelease(&sample)
 			return err
 		}
 		if flags&mfFlagCurrentTypeChanged != 0 {
-			_ = d.refreshFormat()
+			if err := d.refreshFormat(false); err != nil {
+				mfRelease(&sample)
+				return err
+			}
 		}
 		if sample == nil {
 			if flags&mfFlagEndOfStream != 0 {
+				d.atEOF = true
 				return io.EOF
+			}
+			emptyTicks++
+			if emptyTicks >= maxEmptyReadTicks {
+				return invalid("Media Foundation produced no audio samples")
 			}
 			continue
 		}
+		emptyTicks = 0
 		err = d.unpackSample(sample, tsHns)
 		mfRelease(&sample)
 		if err != nil {
 			return err
 		}
+		if flags&mfFlagEndOfStream != 0 {
+			d.atEOF = true
+		}
 		if len(d.pending) > 0 {
 			return nil
 		}
-		if flags&mfFlagEndOfStream != 0 {
+		if d.atEOF {
 			return io.EOF
 		}
 	}
@@ -689,8 +781,9 @@ func (d *winDecoder) unpackSample(sample *imfSample, tsHns int64) error {
 		} else {
 			d.rawFloat = d.rawFloat[:nSamples]
 		}
-		src := unsafe.Slice((*float32)(unsafe.Pointer(&raw[0])), nSamples)
-		copy(d.rawFloat, src)
+		for i := range nSamples {
+			d.rawFloat[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
+		}
 	} else {
 		bytesPerFrame := d.inCh * 2
 		frames = len(raw) / bytesPerFrame
@@ -744,12 +837,20 @@ func (d *winDecoder) unpackSample(sample *imfSample, tsHns int64) error {
 
 func (d *winDecoder) seek(frame int64) error {
 	return d.do(func() error {
-		d.pending = d.pending[:0]
-		_ = d.sr.flush(mfStreamFirstAudio)
-		hns := frame * 10_000_000 / int64(d.fmt.SampleRate)
+		rate := int64(d.fmt.SampleRate)
+		sec, rem := frame/rate, frame%rate
+		if sec > (math.MaxInt64-10_000_000)/10_000_000 {
+			return io.EOF
+		}
+		hns := sec*10_000_000 + rem*10_000_000/rate
+		if d.atEOF {
+			_ = d.sr.flush(mfStreamFirstAudio)
+		}
 		if err := d.sr.setCurrentPosition(hns); err != nil {
 			return err
 		}
+		d.pending = d.pending[:0]
+		d.atEOF = false
 		d.seeking = true
 		d.seekFrame = frame
 		return nil
@@ -757,14 +858,9 @@ func (d *winDecoder) seek(frame int64) error {
 }
 
 func (d *winDecoder) close() error {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return nil
-	}
-	d.closed = true
-	cmds := d.cmds
-	d.mu.Unlock()
-	close(cmds)
+	d.closeOnce.Do(func() {
+		close(d.stop)
+	})
+	<-d.exited
 	return nil
 }

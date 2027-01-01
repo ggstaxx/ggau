@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/ggstaxx/ggau"
 )
@@ -71,7 +73,7 @@ type decoderBackend interface {
 	format() ggau.Format
 	frames() (n int64, known bool)
 	canSeek() bool
-	read(dst []float32) (frames int, err error)
+	read(ctx context.Context, dst []float32) (frames int, err error)
 	seek(frame int64) error
 	close() error
 }
@@ -84,15 +86,17 @@ var (
 // Reader decodes audio through the operating system's native codec framework.
 // It implements ggau.Source, ggau.Seeker, ggau.Sized and io.Closer.
 type Reader struct {
-	dec     decoderBackend
-	cleanup runtime.Cleanup
-	format  ggau.Format
-	frames  int64 // -1 if unknown
-	seekOK  bool
-	pos     int64
-	atEOF   bool
-	closed  bool
-	err     error // sticky until a seek
+	mu        sync.Mutex
+	dec       decoderBackend
+	cleanup   runtime.Cleanup
+	format    ggau.Format
+	frames    int64 // -1 if unknown
+	seekOK    bool
+	pos       int64
+	afterSeek bool // true after SeekFrame until at least one frame is read
+	atEOF     bool
+	closed    bool
+	err       error // sticky until a seek
 }
 
 var (
@@ -121,11 +125,11 @@ func Open(path string, opts ...Option) (*Reader, error) {
 // NewReader opens an audio stream from r using the OS codec backend. The Reader
 // never closes r.
 //
-// On macOS, a seekable reader (io.ReadSeeker or io.ReaderAt with a known size)
-// is streamed directly via AudioFile callbacks without buffering the whole file
-// in memory; non-seekable readers are buffered up to 256 MiB. On Windows, the
-// stream is buffered into a Media Foundation memory byte stream (up to 256 MiB);
-// use Open for large files on disk.
+// On macOS, a seekable reader (io.ReadSeeker) is streamed directly via
+// AudioFile callbacks without buffering the whole file in memory; non-seekable
+// readers are buffered up to 256 MiB. On Windows, the stream is buffered into a
+// Media Foundation memory byte stream (up to 256 MiB); use Open for large files
+// on disk.
 func NewReader(r io.Reader, opts ...Option) (*Reader, error) {
 	if r == nil {
 		return nil, invalid("nil reader")
@@ -165,13 +169,19 @@ func newReaderFromBackend(dec decoderBackend) (*Reader, error) {
 func (r *Reader) Format() ggau.Format { return r.format }
 
 // Frames implements ggau.Sized. It may be unknown until the stream reaches EOF.
-func (r *Reader) Frames() (n int64, known bool) { return max(0, r.frames), r.frames >= 0 }
+func (r *Reader) Frames() (n int64, known bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return max(0, r.frames), r.frames >= 0
+}
 
 // CanSeek implements ggau.Seeker.
 func (r *Reader) CanSeek() bool { return r.seekOK }
 
 // ReadFrames implements ggau.Source. Non-finite samples become 0.
 func (r *Reader) ReadFrames(ctx context.Context, dst []float32) (n int, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed {
 		return 0, fmt.Errorf("native: %w", ggau.ErrClosed)
 	}
@@ -187,24 +197,32 @@ func (r *Reader) ReadFrames(ctx context.Context, dst []float32) (n int, err erro
 		if r.err != nil {
 			return n, r.err
 		}
-		got, rerr := r.dec.read(dst)
+		got, rerr := r.dec.read(ctx, dst)
 		if got > 0 {
 			sanitize(dst[:got*ch])
 			dst = dst[got*ch:]
 			n += got
 			r.pos += int64(got)
+			r.afterSeek = false
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
-				r.frames = r.pos
+				if !r.afterSeek {
+					r.frames = r.pos
+				}
 				r.atEOF = true
 				return n, io.EOF
+			}
+			if ctx.Err() != nil && errors.Is(rerr, ctx.Err()) {
+				return n, ctx.Err()
 			}
 			r.err = classifyErr(rerr)
 			return n, r.err
 		}
 		if got == 0 {
-			r.frames = r.pos
+			if !r.afterSeek {
+				r.frames = r.pos
+			}
 			r.atEOF = true
 			return n, io.EOF
 		}
@@ -217,6 +235,8 @@ func (r *Reader) SeekFrame(ctx context.Context, target int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed {
 		return fmt.Errorf("native: %w", ggau.ErrClosed)
 	}
@@ -226,26 +246,35 @@ func (r *Reader) SeekFrame(ctx context.Context, target int64) error {
 	if target < 0 {
 		return errors.New("native: seek to a negative frame")
 	}
-	r.err = nil
 	if r.frames >= 0 && target >= r.frames {
+		r.err = nil
 		r.pos = r.frames
+		r.afterSeek = false
 		r.atEOF = true
 		return nil
 	}
 	if err := r.dec.seek(target); err != nil {
 		if errors.Is(err, io.EOF) {
+			r.err = nil
 			if r.frames >= 0 {
 				r.pos = r.frames
 			} else {
 				r.pos = target
+				r.afterSeek = true
 			}
 			r.atEOF = true
 			return nil
 		}
+		// A rejected unsupported seek leaves the stream readable; do not poison r.err.
+		if errors.Is(err, ErrUnsupported) {
+			return err
+		}
 		r.err = classifyErr(err)
 		return r.err
 	}
+	r.err = nil
 	r.pos = target
+	r.afterSeek = true
 	r.atEOF = false
 	return nil
 }
@@ -253,6 +282,8 @@ func (r *Reader) SeekFrame(ctx context.Context, target int64) error {
 // Close releases the underlying OS decoder resources. Safe to call more than
 // once.
 func (r *Reader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed {
 		return nil
 	}
@@ -261,9 +292,7 @@ func (r *Reader) Close() error {
 	if r.dec == nil {
 		return nil
 	}
-	err := r.dec.close()
-	r.dec = nil
-	return err
+	return r.dec.close()
 }
 
 func sanitize(s []float32) {
@@ -347,7 +376,8 @@ func downmixMatrix(channels int) [][2]float32 {
 	case 6:
 		m = [][2]float32{left, right, mid, mid, sideL, sideR}
 	case 7:
-		m = [][2]float32{left, right, mid, mid, sideL, sideR, back}
+		// WAVE 6.1 order: FL, FR, FC, LFE, BC, SL, SR.
+		m = [][2]float32{left, right, mid, mid, back, sideL, sideR}
 	case 8:
 		m = [][2]float32{left, right, mid, mid, sideL, sideR, sideL, sideR}
 	default:
@@ -389,7 +419,7 @@ func unsupported(format string, args ...any) error {
 }
 
 func classifyErr(err error) error {
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ggau.ErrClosed) {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ggau.ErrClosed) || errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return fmt.Errorf("native: %w: %w", ErrInvalid, err)
