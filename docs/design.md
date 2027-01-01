@@ -130,6 +130,7 @@ ggau/codec/mp3         MP3 읽기 (hajimehoshi/go-mp3)
 ggau/codec/vorbis      Ogg Vorbis 읽기 (jfreymuth/oggvorbis)
 ggau/codec/opus        Ogg Opus 읽기와 쓰기 (pion/opus)
 ggau/codec/aac         MP4와 ADTS의 AAC 읽기(gen2brain/aac)와 OS 인코더 쓰기(AudioToolbox, Media Foundation)
+ggau/codec/native      OS 네이티브 디코더 (macOS AudioToolbox, Windows Media Foundation)
 ggau/voice             Opus 송수신, 지터 버퍼, 손실 은닉, 클럭 보정
 ggau/voice/denoise     녹음한 말소리의 잡음 제거 (VoiceBlender/rnnoise-go)
 ggau/peaks             파형용 다단계 min/max/RMS
@@ -366,6 +367,16 @@ call.Stats()                    // 끊긴 횟수, 버퍼 길이, 손실
 - 조각난 MP4(`mvex`가 있는 파일), 암호화된 파일, 도중에 형식이 바뀌는 트랙과 ADTS, 탐색할 수 없는 MP4는 읽지 않는다. 편집이 여러 개이면 시작 위치만 따른다.
 - AAC의 일부에는 나라에 따라 특허가 남아 있을 수 있다. import하지 않는 앱에는 들어가지 않는다.
 - 쓰기(`Writer`)는 `ggau.Sink`를 구현하며 OS 내장 AAC-LC 인코더로 원시 패킷을 만들고 순수 Go 묵서로 MP4(`.m4a`) 또는 ADTS(`.aac`)를 쓴다. `io.WriteSeeker`에는 기본으로 `.m4a`(4GiB 초과 시 64비트 `mdat`와 `co64`로 전환, `iTunSMPB`와 `elst`로 정확한 무공백 길이 기록)를 쓰고, 탐색할 수 없는 스트림에는 ADTS를 쓴다(`As`로 명시 가능). macOS는 `purego`로 `AudioToolbox`(`AudioConverter`)를 호출해 **확인**했고(단일 공유 콜백 + `runtime.Pinner`, `afinfo`·`ffmpeg` 검증 포함), Windows는 COM으로 Media Foundation(`CLSID_AACMFTEncoder`, 44.1/48kHz)을 호출하며 Windows CI에서 **확인**했다. 그 외 플랫폼(Linux, 웹 등)은 `ErrUnsupported`를 돌려준다.
+
+### 7.7 OS 네이티브 디코더 (`codec/native`)
+
+순수 Go 디코더(`codec/wav`~`codec/aac`)의 결정성과 무-`Close` 계약을 건드리지 않고, OS가 내장한 디코더를 쓰고 싶을 때 선택하는 별도 패키지다. ALAC, AIFF, CAF, AC-3/E-AC-3, xHE-AAC, WMA 등 순수 Go 디코더가 다루지 않는 포맷 재생이나, AAC 소프트웨어 구현을 바이너리에 넣지 않으려는 앱을 위한 경로다.
+
+- `Open(path)`과 `NewReader(r, Hint(...))` 모두 `ggau.Source`·`Seeker`·`Sized`와 **`io.Closer`**를 구현한다. OS 핸들을 쥐므로 `Close()`로 명시 해제해야 하며, 누락 시 대비로 `runtime.AddCleanup`도 건다.
+- 3~8채널 파일은 스테레오로 다운믹스한다.
+- **macOS (`AudioToolbox`)**: `purego`로 `ExtAudioFileOpenURL`(파일 직접 스트리밍)과 `AudioFileOpenWithCallbacks`+`ExtAudioFileWrapAudioFileID`(탐색 가능한 `io.ReadSeeker` 직접 스트리밍, 공유 콜백 2개)를 호출한다. MP3, AAC(LC/HE/HEv2), FLAC, Opus, Vorbis, ALAC, AIFF, CAF의 디코드·탐색을 **확인**했다.
+- **Windows (`Media Foundation`)**: COM으로 `IMFSourceReader`(`MFCreateSourceReaderFromURL` / `CreateStreamOnHGlobal`+`MFCreateMFByteStreamOnStream`+`MFCreateSourceReaderFromByteStream`)를 전용 COM 스레드에서 호출한다. `MFAudioFormat_Float`(미지원 시 16비트 PCM fallback)으로 받고 3~8채널은 Go에서 다운믹스한다.
+- **Linux, BSD, 웹**: 표준 OS 코덱 API가 없으므로 `ErrUnsupported`를 돌려준다.
 
 ## 8. 파형
 
