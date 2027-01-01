@@ -36,8 +36,6 @@ const (
 	// mfMinFrames is the minimum number of PCM frames fed before draining so
 	// Windows' mfAACEnc.dll always flushes at least one compressed access unit.
 	mfMinFrames = 2 * aacFrameSize
-	// mfAACDelay is the nominal algorithmic priming delay of Microsoft's AAC-LC MFT.
-	mfAACDelay = 1600
 )
 
 var (
@@ -384,7 +382,6 @@ type mfEncoder struct {
 	outSize      uint32
 	fedFrames    int64
 	sampleFrames int64
-	outUnits     int64
 	pcm16        []byte
 	outCopy      []byte
 
@@ -718,7 +715,6 @@ func (e *mfEncoder) emitSample(sample *imfSample, emit func(unit []byte) error) 
 	copy(e.outCopy, raw[:n])
 	buf.unlock()
 
-	e.outUnits++
 	return emit(e.outCopy)
 }
 
@@ -739,10 +735,9 @@ func (e *mfEncoder) flush(emit func(unit []byte) error) (leading, trailing int64
 	if err != nil {
 		return 0, -1, err
 	}
-	all := e.outUnits * aacFrameSize
-	// Cap leading so leading + inputFrames never exceeds encoded frames.
-	leading = min(int64(mfAACDelay), max(0, all-e.fedFrames))
-	return leading, -1, nil
+	// Microsoft's AAC MFT aligns output sample 0 with input sample 0 (0 leading
+	// priming frames), so all extra frames at the end are trailing padding.
+	return 0, -1, nil
 }
 
 func (e *mfEncoder) close() {
