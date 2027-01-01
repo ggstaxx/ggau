@@ -298,6 +298,26 @@ func (b *imfMediaBuffer) setCurrentLength(n uint32) error {
 	return mfCheck("IMFMediaBuffer::SetCurrentLength", r)
 }
 
+func (s *imfSample) setTime(hns int64) error {
+	var r uintptr
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		r, _, _ = syscall.SyscallN(s.vtbl.SetSampleTime, uintptr(unsafe.Pointer(s)), uintptr(uint32(hns)), uintptr(uint32(hns>>32)))
+	} else {
+		r, _, _ = syscall.SyscallN(s.vtbl.SetSampleTime, uintptr(unsafe.Pointer(s)), uintptr(hns))
+	}
+	return mfCheck("IMFSample::SetSampleTime", r)
+}
+
+func (s *imfSample) setDuration(hns int64) error {
+	var r uintptr
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		r, _, _ = syscall.SyscallN(s.vtbl.SetSampleDuration, uintptr(unsafe.Pointer(s)), uintptr(uint32(hns)), uintptr(uint32(hns>>32)))
+	} else {
+		r, _, _ = syscall.SyscallN(s.vtbl.SetSampleDuration, uintptr(unsafe.Pointer(s)), uintptr(hns))
+	}
+	return mfCheck("IMFSample::SetSampleDuration", r)
+}
+
 func (s *imfSample) addBuffer(b *imfMediaBuffer) error {
 	r, _, _ := syscall.SyscallN(s.vtbl.AddBuffer, uintptr(unsafe.Pointer(s)), uintptr(unsafe.Pointer(b)))
 	return mfCheck("IMFSample::AddBuffer", r)
@@ -355,16 +375,18 @@ type mfCmd struct {
 // mfEncoder wraps Microsoft's Media Foundation AAC-LC Encoder MFT on a
 // dedicated COM-initialized OS thread.
 type mfEncoder struct {
-	ch        int
-	bps       int
-	asc       []byte
-	mft       *imfTransform
-	provides  bool
-	outSize   uint32
-	fedFrames int64
-	outUnits  int64
-	pcm16     []byte
-	outCopy   []byte
+	rate         int
+	ch           int
+	bps          int
+	asc          []byte
+	mft          *imfTransform
+	provides     bool
+	outSize      uint32
+	fedFrames    int64
+	sampleFrames int64
+	outUnits     int64
+	pcm16        []byte
+	outCopy      []byte
 
 	cmds   chan mfCmd
 	closed bool
@@ -382,6 +404,7 @@ func openPlatformEncoder(f ggau.Format, bitrate int) (packetEncoder, error) {
 	}
 
 	e := &mfEncoder{
+		rate: f.SampleRate,
 		ch:   f.Channels,
 		bps:  mfBitrate(bitrate),
 		cmds: make(chan mfCmd),
@@ -606,6 +629,14 @@ func (e *mfEncoder) makeInputSample(raw []byte) (*imfSample, error) {
 		return nil, err
 	}
 	mfRelease(&buf)
+	frames := int64(len(raw) / (e.ch * 2))
+	pts := e.sampleFrames * 10_000_000 / int64(e.rate)
+	dur := frames * 10_000_000 / int64(e.rate)
+	if err := errors.Join(sample.setTime(pts), sample.setDuration(dur)); err != nil {
+		mfRelease(&sample)
+		return nil, err
+	}
+	e.sampleFrames += frames
 	return sample, nil
 }
 
