@@ -1,7 +1,8 @@
-// Package aac decodes AAC audio files: MP4 files (.m4a) and ADTS streams
-// (.aac). A Reader implements ggau.Source, ggau.Seeker and ggau.Sized. It
-// reads AAC-LC, HE-AAC and HE-AAC v2, and mixes files of 3 to 8 channels to
-// two.
+// Package aac reads and writes AAC audio files: MP4 files (.m4a) and ADTS
+// streams (.aac). A Reader implements ggau.Source, ggau.Seeker and ggau.Sized;
+// it reads AAC-LC, HE-AAC and HE-AAC v2, and mixes files of 3 to 8 channels to
+// two. A Writer implements ggau.Sink using the operating system's AAC-LC
+// encoder (AudioToolbox on macOS, Media Foundation on Windows).
 package aac
 
 import (
