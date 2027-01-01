@@ -128,8 +128,8 @@ ggau/codec/wav         WAV 읽기와 쓰기
 ggau/codec/flac        FLAC 읽기 (mewkiz/flac)
 ggau/codec/mp3         MP3 읽기 (hajimehoshi/go-mp3)
 ggau/codec/vorbis      Ogg Vorbis 읽기 (jfreymuth/oggvorbis)
-ggau/codec/opus        Ogg Opus 읽기 (pion/opus)
-ggau/codec/aac         MP4와 ADTS의 AAC 읽기 (gen2brain/aac)
+ggau/codec/opus        Ogg Opus 읽기와 쓰기 (pion/opus)
+ggau/codec/aac         MP4와 ADTS의 AAC 읽기(gen2brain/aac)와 OS 인코더 쓰기(AudioToolbox, Media Foundation)
 ggau/voice             Opus 송수신, 지터 버퍼, 손실 은닉, 클럭 보정
 ggau/voice/denoise     녹음한 말소리의 잡음 제거 (VoiceBlender/rnnoise-go)
 ggau/peaks             파형용 다단계 min/max/RMS
@@ -351,10 +351,11 @@ call.Stats()                    // 끊긴 횟수, 버퍼 길이, 손실
 - 탐색은 페이지의 위치 값(granule)으로 이분 탐색하고, 목표보다 400ms 앞에서부터 디코드해 버린다. RFC의 최소값은 80ms이지만 그때는 오차가 남는 음악이 있었다.
 - 잃어버린 페이지 자리는 다음 페이지의 위치 값에 맞춰 무음으로 채운다. 그래서 길이와 탐색 위치가 그대로다. 10분이 넘는 틈은 잘못된 위치 값으로 보고 무시한다.
 - 이어 붙인 스트림은 첫 번째만 읽는다. 일련번호가 같아도 구분하지만, 두 파일의 비트레이트가 크게 다르면 길이를 잘못 알 수 있다. 이때도 재생은 첫 번째 파일의 끝에서 멈춘다.
+- 쓰기(`Writer`)는 `ggau.Sink`를 구현하며 모든 플랫폼에서 순수 Go로 동작한다. 48kHz가 아닌 입력은 `internal/mix.Resampler`로 48kHz로 변환하고 원본 샘플레이트는 `OpusHead`에 남긴다. CELT 겹침 지연(120프레임)을 `pre-skip`으로 기록하고 마지막 페이지의 granule을 정확히 맞춰 `codec/opus.Reader`가 원본 길이를 그대로 읽는다. 누락 구간은 기본으로 무음으로 채우며 `SkipGaps`로 건너뛸 수 있다.
 
 ### 7.6 AAC 파일
 
-`codec/aac`는 `gen2brain/aac`로 디코드한다. AAC-LC, HE-AAC, HE-AAC v2를 읽고 의존성이 없다. MP4(`.m4a`)와 ADTS(`.aac`) 컨테이너는 직접 읽는다.
+`codec/aac`의 읽기는 `gen2brain/aac`로 디코드한다. AAC-LC, HE-AAC, HE-AAC v2를 읽고 의존성이 없다. MP4(`.m4a`)와 ADTS(`.aac`) 컨테이너는 직접 읽고 쓴다.
 
 - 출력은 파일의 샘플레이트이며 1~2채널이다. HE-AAC는 확장된 샘플레이트로 읽고, 모노이면 디코더가 2채널로 낸다. 3~8채널 파일은 `codec/opus`와 같은 계수로 섞는다. 채널 배치를 파일이 직접 적은 경우(PCE)에는 디코더가 그 배치를 알려 주지 않아 흔한 배치로 본다. 4채널이면 앞 둘과 뒤 둘, 7채널이면 양옆 둘과 뒤 하나가 있는 6.1이다.
 - HE-AAC인지는 헤더에 없을 수 있어, 여는 동안 처음 24개 단위를 디코드해 알아낸다. 디코드에 실패한 단위가 바꾼 형식은 따르지 않는다.
@@ -364,6 +365,7 @@ call.Stats()                    // 끊긴 횟수, 버퍼 길이, 손실
 - 표의 숫자만으로 메모리나 재생 시간이 커지지 않게 한다. 소리를 담을 수 없을 만큼 작거나 파일 밖에 있는 단위가 1000개를 넘는 MP4는 거절하고, 여는 동안 ADTS 스트림에서 프레임이 아닌 데이터는 1MiB까지만 넘긴다. 파일에서는 프레임 없이 64MiB가 지나면 거기서 끝난 것으로 본다. 앞의 ID3 태그는 16개, 합쳐서 64MiB까지 읽는다.
 - 조각난 MP4(`mvex`가 있는 파일), 암호화된 파일, 도중에 형식이 바뀌는 트랙과 ADTS, 탐색할 수 없는 MP4는 읽지 않는다. 편집이 여러 개이면 시작 위치만 따른다.
 - AAC의 일부에는 나라에 따라 특허가 남아 있을 수 있다. import하지 않는 앱에는 들어가지 않는다.
+- 쓰기(`Writer`)는 `ggau.Sink`를 구현하며 OS 내장 AAC-LC 인코더로 원시 패킷을 만들고 순수 Go 묵서로 MP4(`.m4a`) 또는 ADTS(`.aac`)를 쓴다. `io.WriteSeeker`에는 기본으로 `.m4a`(4GiB 초과 시 64비트 `mdat`와 `co64`로 전환, `iTunSMPB`와 `elst`로 정확한 무공백 길이 기록)를 쓰고, 탐색할 수 없는 스트림에는 ADTS를 쓴다(`As`로 명시 가능). macOS는 `purego`로 `AudioToolbox`(`AudioConverter`)를 호출해 **확인**했고(단일 공유 콜백 + `runtime.Pinner`, `afinfo` 검증 포함), Windows는 COM으로 Media Foundation(`CLSID_AACMFTEncoder`, 44.1/48kHz)을 호출하도록 구현했으나 실기 검증은 **미확인**이다. 그 외 플랫폼(Linux, 웹 등)은 `ErrUnsupported`를 돌려준다.
 
 ## 8. 파형
 
