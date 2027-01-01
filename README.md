@@ -58,6 +58,7 @@ call.NewPlayer(peer).Play()
 | `codec/vorbis` | Ogg Vorbis reader |
 | `codec/opus` | Ogg Opus reader |
 | `codec/aac` | AAC reader for `.m4a` and `.aac` |
+| `codec/native` | OS-native decoder (macOS AudioToolbox, Windows Media Foundation) |
 | `voice` | Opus packets to and from a session |
 | `voice/denoise` | takes noise out of recorded speech |
 | `peaks` | waveforms at every zoom level |
