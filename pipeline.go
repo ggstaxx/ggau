@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"time"
 )
 
@@ -43,7 +45,7 @@ func Copy(ctx context.Context, dst Sink, src Source) (int64, error) {
 			return written, err
 		}
 		n, err := src.ReadFrames(ctx, buf)
-		if n < 0 || n*f.Channels > len(buf) {
+		if n < 0 || n > len(buf)/f.Channels {
 			_ = dst.Close()
 			return written, fmt.Errorf("copy: source returned %d frames", n)
 		}
@@ -103,14 +105,21 @@ func Convert(src Source, to Format) (Source, error) {
 	}
 
 	rsCh := min(in.Channels, to.Channels)
+	inFrames := 4096
+	if to.SampleRate > in.SampleRate {
+		// Cap input read size for large upsampling ratios so pending stays bounded.
+		inFrames = max(16, 4096*in.SampleRate/to.SampleRate)
+	}
+	lv, isLive := src.(Live)
 	cs := &convertedSource{
 		src:   src,
 		in:    in,
 		out:   to,
+		live:  isLive,
 		conv:  newConverter(rsCh, in.SampleRate, to.SampleRate),
-		inBuf: make([]float32, 4096*in.Channels),
+		inBuf: make([]float32, inFrames*in.Channels),
 	}
-	if lv, ok := src.(Live); ok {
+	if isLive {
 		return &liveConvertedSource{convertedSource: cs, live: lv}, nil
 	}
 	return cs, nil
@@ -119,6 +128,7 @@ func Convert(src Source, to Format) (Source, error) {
 type convertedSource struct {
 	src     Source
 	in, out Format
+	live    bool
 	conv    *converter
 	inBuf   []float32
 	monoBuf []float32
@@ -153,7 +163,7 @@ func (c *convertedSource) Frames() (int64, bool) {
 	if !known {
 		return 0, false
 	}
-	return rescale(n, c.in.SampleRate, c.out.SampleRate), true
+	return ceilRescale(n, c.in.SampleRate, c.out.SampleRate), true
 }
 
 func (c *convertedSource) CanSeek() bool {
@@ -172,14 +182,82 @@ func (c *convertedSource) SeekFrame(ctx context.Context, frame int64) error {
 	if frame < 0 {
 		return errors.New("convert: seek to a negative frame")
 	}
-	inTarget := rescale(frame, c.out.SampleRate, c.in.SampleRate)
-	if err := s.SeekFrame(ctx, inTarget); err != nil {
+
+	var startIn, skipOut int64
+	if c.conv.rs == nil {
+		startIn = frame
+	} else {
+		g := gcdInt(c.in.SampleRate, c.out.SampleRate)
+		num, den := int64(c.in.SampleRate/g), int64(c.out.SampleRate/g)
+		blocks := frame / den
+		if den <= 4096 && blocks <= math.MaxInt64/num {
+			// Align to an exact integer input/output boundary and include filter
+			// preroll so phase and waveform match sequential decoding.
+			prerollIn := int64(math.Ceil(c.conv.rs.Delay()))
+			prerollBlocks := (prerollIn + num - 1) / num
+			maxPrerollBlocks := int64(4096) / den
+			back := min(blocks, min(prerollBlocks, maxPrerollBlocks))
+			startBlock := blocks - back
+			startIn = startBlock * num
+			skipOut = frame - startBlock*den
+		} else {
+			startIn = floorRescale(frame, c.out.SampleRate, c.in.SampleRate)
+			startOut := ceilRescale(startIn, c.in.SampleRate, c.out.SampleRate)
+			if frame > startOut {
+				skipOut = frame - startOut
+			}
+		}
+	}
+
+	if err := s.SeekFrame(ctx, startIn); err != nil {
 		return err
 	}
 	c.conv.reset()
 	c.pending = c.pending[:0]
 	c.drained = false
 	c.err = nil
+	if skipOut > 0 {
+		if err := c.discard(ctx, skipOut); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *convertedSource) discard(ctx context.Context, frames int64) error {
+	ch := c.out.Channels
+	for frames > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(c.pending) > 0 {
+			avail := int64(len(c.pending) / ch)
+			drop := min(avail, frames)
+			c.pending = c.pending[int(drop)*ch:]
+			frames -= drop
+			continue
+		}
+		if c.drained {
+			return nil
+		}
+		if c.err != nil {
+			return c.err
+		}
+		want := int(min(frames, 4096))
+		if err := c.fill(ctx, want); err != nil {
+			if err == io.EOF {
+				continue
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			c.err = err
+			if len(c.pending) > 0 {
+				continue
+			}
+			return err
+		}
+	}
 	return nil
 }
 
@@ -203,7 +281,7 @@ func (c *convertedSource) ReadFrames(ctx context.Context, dst []float32) (n int,
 		if c.err != nil {
 			return n, c.err
 		}
-		if err := c.fill(ctx); err != nil {
+		if err := c.fill(ctx, len(dst)/ch); err != nil {
 			if err == io.EOF {
 				continue // drain may have placed tail samples into c.pending
 			}
@@ -211,26 +289,36 @@ func (c *convertedSource) ReadFrames(ctx context.Context, dst []float32) (n int,
 				return n, ctx.Err()
 			}
 			c.err = err
+			if len(c.pending) > 0 {
+				continue // deliver already-converted frames before returning c.err
+			}
 			return n, err
 		}
 	}
 	return n, nil
 }
 
-func (c *convertedSource) fill(ctx context.Context) error {
+func (c *convertedSource) fill(ctx context.Context, wantOut int) error {
 	c.pending = c.pending[:0]
 	inCh := c.in.Channels
+	maxIn := len(c.inBuf) / inCh
+	reqIn := maxIn
+	if c.live {
+		need := ceilRescale(int64(max(1, wantOut)), c.out.SampleRate, c.in.SampleRate)
+		reqIn = max(1, min(maxIn, int(min(need, int64(maxIn)))))
+	}
+	buf := c.inBuf[:reqIn*inCh]
 	for dull := 0; len(c.pending) == 0; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		got, err := c.src.ReadFrames(ctx, c.inBuf)
-		if got < 0 || got*inCh > len(c.inBuf) {
+		got, err := c.src.ReadFrames(ctx, buf)
+		if got < 0 || got > reqIn {
 			return fmt.Errorf("convert: source returned %d frames", got)
 		}
 		if got > 0 {
 			dull = 0
-			in := c.inBuf[:got*inCh]
+			in := buf[:got*inCh]
 			clean(in)
 			c.push(in)
 		} else if err == nil {
@@ -244,6 +332,10 @@ func (c *convertedSource) fill(ctx context.Context) error {
 			return io.EOF
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			c.conv.drain(c.appendOut)
 			return err
 		}
 	}
@@ -263,7 +355,7 @@ func (c *convertedSource) appendOut(s []float32) {
 	}
 	if c.in.Channels == 1 && c.out.Channels == 2 {
 		base := len(c.pending)
-		c.pending = append(c.pending, make([]float32, len(s)*2)...)
+		c.pending = slices.Grow(c.pending, len(s)*2)[:base+len(s)*2]
 		dst := c.pending[base:]
 		for i, v := range s {
 			dst[2*i] = v
@@ -294,8 +386,14 @@ func ConvertSink(dst Sink, to Format) (Sink, error) {
 const (
 	sinkIdle = iota
 	sinkOpen
+	sinkFailed
 	sinkClosed
 )
+
+type sinkStamp struct {
+	frame int64
+	t     time.Time
+}
 
 type convertedSink struct {
 	dst  Sink
@@ -307,17 +405,24 @@ type convertedSink struct {
 	state   int
 	err     error
 
-	outFrame int64
-	lastEpoch int
-	cleanBuf []float32
-	monoBuf  []float32
-	outBuf   []float32
+	started    bool
+	inFrame    int64
+	outFrame   int64
+	pendingGap int64
+	lastEpoch  int
+	times      []sinkStamp
+	cleanBuf   []float32
+	monoBuf    []float32
+	outBuf     []float32
 }
 
 var _ Sink = (*convertedSink)(nil)
 
 func (s *convertedSink) Start(in Format) error {
-	if s.state != sinkIdle {
+	switch s.state {
+	case sinkClosed:
+		return fmt.Errorf("convert sink: %w", ErrClosed)
+	case sinkOpen, sinkFailed:
 		return errors.New("convert sink: Start called twice")
 	}
 	if err := in.check(); err != nil {
@@ -334,6 +439,7 @@ func (s *convertedSink) Start(in Format) error {
 		return fmt.Errorf("convert sink: %w", err)
 	}
 	if err := s.dst.Start(out); err != nil {
+		s.state = sinkFailed
 		return err
 	}
 	s.in = in
@@ -354,92 +460,122 @@ func (s *convertedSink) WriteBlock(b Block) error {
 		return s.err
 	}
 	if s.pass {
+		b.Samples = s.sanitizeCopy(b.Samples)
 		if err := s.dst.WriteBlock(b); err != nil {
 			s.err = err
 		}
 		return s.err
 	}
 
-	var outGap int64
-	if b.Gap > 0 {
+	target := rescale(b.Frame, s.in.SampleRate, s.out.SampleRate)
+	if !s.started {
+		s.started = true
+		s.outFrame = target
+		s.lastEpoch = b.Epoch
+		if b.Gap > 0 {
+			s.pendingGap = rescale(b.Gap, s.in.SampleRate, s.out.SampleRate)
+		}
+	} else if b.Gap > 0 || b.Epoch != s.lastEpoch || b.Frame != s.inFrame {
 		// Drain buffered audio before the discontinuity so filter state never
-		// bleeds across a gap.
+		// bleeds across a gap, epoch switch or frame jump.
 		if err := s.drain(s.lastEpoch); err != nil {
 			s.err = err
 			return err
 		}
-		s.conv.reset()
-		target := rescale(b.Frame, s.in.SampleRate, s.out.SampleRate)
-		if target > s.outFrame {
-			outGap = target - s.outFrame
-		} else {
-			outGap = rescale(b.Gap, s.in.SampleRate, s.out.SampleRate)
-		}
-		s.outFrame += outGap
-	}
-	s.lastEpoch = b.Epoch
-
-	inCh := s.in.Channels
-	n := len(b.Samples) / inCh * inCh
-	if n == 0 {
-		if outGap > 0 {
-			if err := s.dst.WriteBlock(Block{
-				Frame: s.outFrame,
-				Gap:   outGap,
-				Time:  b.Time,
-				Epoch: b.Epoch,
-			}); err != nil {
+		// If an earlier empty gap belonged to a different epoch, flush it first.
+		if s.pendingGap > 0 && b.Epoch != s.lastEpoch {
+			if err := s.flushPendingGap(s.lastEpoch); err != nil {
 				s.err = err
 				return err
 			}
 		}
+		s.conv.reset()
+		s.times = s.times[:0]
+		if target > s.outFrame {
+			s.pendingGap = addInt64(s.pendingGap, target-s.outFrame)
+			s.outFrame = target
+		} else if b.Frame < s.inFrame {
+			// Explicit backwards frame jump: re-anchor without inventing a gap.
+			s.outFrame = target
+			s.pendingGap = 0
+		}
+		s.lastEpoch = b.Epoch
+	}
+
+	inCh := s.in.Channels
+	frames := len(b.Samples) / inCh
+	s.inFrame = addInt64(b.Frame, int64(frames))
+
+	if !b.Time.IsZero() {
+		if n := len(s.times); n > 0 && s.times[n-1].frame == target {
+			s.times[n-1].t = b.Time
+		} else {
+			s.times = append(s.times, sinkStamp{frame: target, t: b.Time})
+		}
+	}
+
+	if frames == 0 {
 		return nil
 	}
 
-	in := s.sanitizeCopy(b.Samples[:n])
+	in := s.sanitizeCopy(b.Samples[:frames*inCh])
 	if s.in.Channels == 2 && s.out.Channels == 1 {
 		in = stereoToMono(&s.monoBuf, in)
 	}
 
-	first := true
 	var writeErr error
 	s.conv.convert(in, func(chunk []float32) {
 		if writeErr != nil || len(chunk) == 0 {
 			return
 		}
-		out := s.expandChannels(chunk)
-		frames := int64(len(out) / s.out.Channels)
-		blk := Block{
-			Samples: out,
-			Frame:   s.outFrame,
-			Epoch:   b.Epoch,
-		}
-		if first {
-			blk.Gap = outGap
-			blk.Time = b.Time
-			first = false
-		}
-		s.outFrame += frames
-		writeErr = s.dst.WriteBlock(blk)
+		writeErr = s.emitChunk(chunk, b.Epoch)
 	})
 	if writeErr != nil {
 		s.err = writeErr
 		return writeErr
 	}
-	// If the resampler buffered all input without emitting yet, still report
-	// any gap right away so the downstream timeline stays intact.
-	if first && outGap > 0 {
-		if err := s.dst.WriteBlock(Block{
-			Frame: s.outFrame,
-			Gap:   outGap,
-			Time:  b.Time,
-			Epoch: b.Epoch,
-		}); err != nil {
-			s.err = err
-			return err
-		}
-	}
 	return nil
+}
+
+func (s *convertedSink) emitChunk(chunk []float32, epoch int) error {
+	out := s.expandChannels(chunk)
+	frames := int64(len(out) / s.out.Channels)
+	blk := Block{
+		Samples: out,
+		Frame:   s.outFrame,
+		Gap:     s.pendingGap,
+		Time:    s.timeFor(s.outFrame),
+		Epoch:   epoch,
+	}
+	s.pendingGap = 0
+	s.outFrame = addInt64(s.outFrame, frames)
+	return s.dst.WriteBlock(blk)
+}
+
+func (s *convertedSink) flushPendingGap(epoch int) error {
+	blk := Block{
+		Frame: s.outFrame,
+		Gap:   s.pendingGap,
+		Time:  s.timeFor(s.outFrame),
+		Epoch: epoch,
+	}
+	s.pendingGap = 0
+	return s.dst.WriteBlock(blk)
+}
+
+func (s *convertedSink) timeFor(outFrame int64) time.Time {
+	if len(s.times) == 0 {
+		return time.Time{}
+	}
+	drop := 0
+	for drop+1 < len(s.times) && s.times[drop+1].frame <= outFrame {
+		drop++
+	}
+	if drop > 0 {
+		s.times = slices.Delete(s.times, 0, drop)
+	}
+	from := s.times[0]
+	return from.t.Add(timeAt(outFrame-from.frame, s.out.SampleRate))
 }
 
 func (s *convertedSink) drain(epoch int) error {
@@ -451,15 +587,7 @@ func (s *convertedSink) drain(epoch int) error {
 		if writeErr != nil || len(chunk) == 0 {
 			return
 		}
-		out := s.expandChannels(chunk)
-		frames := int64(len(out) / s.out.Channels)
-		blk := Block{
-			Samples: out,
-			Frame:   s.outFrame,
-			Epoch:   epoch,
-		}
-		s.outFrame += frames
-		writeErr = s.dst.WriteBlock(blk)
+		writeErr = s.emitChunk(chunk, epoch)
 	})
 	return writeErr
 }
@@ -484,7 +612,7 @@ func (s *convertedSink) expandChannels(chunk []float32) []float32 {
 func (s *convertedSink) sanitizeCopy(src []float32) []float32 {
 	dirty := false
 	for _, v := range src {
-		if v-v != 0 {
+		if !(v > -1e9 && v < 1e9) {
 			dirty = true
 			break
 		}
@@ -498,7 +626,7 @@ func (s *convertedSink) sanitizeCopy(src []float32) []float32 {
 		s.cleanBuf = s.cleanBuf[:len(src)]
 	}
 	for i, v := range src {
-		if v-v != 0 {
+		if !(v > -1e9 && v < 1e9) {
 			v = 0
 		}
 		s.cleanBuf[i] = v
@@ -515,12 +643,12 @@ func (s *convertedSink) Close() error {
 	var drainErr error
 	if was == sinkOpen && !s.pass && s.err == nil {
 		drainErr = s.drain(s.lastEpoch)
+		if drainErr == nil && s.pendingGap > 0 {
+			drainErr = s.flushPendingGap(s.lastEpoch)
+		}
 	}
 	closeErr := s.dst.Close()
-	if drainErr != nil {
-		return drainErr
-	}
-	return closeErr
+	return errors.Join(drainErr, closeErr)
 }
 
 func stereoToMono(dst *[]float32, src []float32) []float32 {
@@ -532,7 +660,58 @@ func stereoToMono(dst *[]float32, src []float32) []float32 {
 	}
 	out := *dst
 	for i := range frames {
-		out[i] = 0.5 * (src[2*i] + src[2*i+1])
+		out[i] = float32(0.5 * (float64(src[2*i]) + float64(src[2*i+1])))
 	}
 	return out
+}
+
+func ceilRescale(frames int64, from, to int) int64 {
+	if frames <= 0 {
+		return 0
+	}
+	f, t := int64(from), int64(to)
+	q, r := frames/f, frames%f
+	if q > math.MaxInt64/t {
+		return math.MaxInt64
+	}
+	rem := (r*t + f - 1) / f
+	prod := q * t
+	if rem > math.MaxInt64-prod {
+		return math.MaxInt64
+	}
+	return prod + rem
+}
+
+func floorRescale(frames int64, from, to int) int64 {
+	if frames <= 0 {
+		return 0
+	}
+	f, t := int64(from), int64(to)
+	q, r := frames/f, frames%f
+	if q > math.MaxInt64/t {
+		return math.MaxInt64
+	}
+	rem := (r * t) / f
+	prod := q * t
+	if rem > math.MaxInt64-prod {
+		return math.MaxInt64
+	}
+	return prod + rem
+}
+
+func addInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
 }
