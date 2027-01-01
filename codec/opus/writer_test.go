@@ -135,8 +135,15 @@ func TestOpusWriterRoundTrip(t *testing.T) {
 			if !known {
 				t.Fatal("Frames unknown on seekable Ogg Opus")
 			}
-			if tc.rate == 48000 && gotFrames != int64(tc.frames) {
-				t.Fatalf("Frames = %d, want %d", gotFrames, tc.frames)
+			if tc.rate == 48000 {
+				if gotFrames != int64(tc.frames) {
+					t.Fatalf("Frames = %d, want %d", gotFrames, tc.frames)
+				}
+			} else {
+				want48k := int64(tc.frames) * 48000 / int64(tc.rate)
+				if diff := gotFrames - want48k; diff < -2 || diff > 2 {
+					t.Fatalf("resampled Frames = %d, want ~%d", gotFrames, want48k)
+				}
 			}
 			got := decodeAllOpus(t, r)
 			if int64(len(got)) != gotFrames*int64(tc.ch) {

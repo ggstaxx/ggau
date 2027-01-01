@@ -301,6 +301,52 @@ func TestWriterStickyErrorClosesEncoder(t *testing.T) {
 	if !enc.closed {
 		t.Fatal("native encoder leaked after write error")
 	}
+
+	// Encoder failure mid-recording still finalizes MP4 so already-written units remain readable.
+	encErr := errors.New("encoder boom")
+	var enc2 *failingFakeEncoder
+	withFakeEncoder(t, func(f ggau.Format, bps int) (packetEncoder, error) {
+		enc2 = &failingFakeEncoder{fakeEncoder: newFakeEncoder(f, bps, fakeSilentUnit(f.Channels), 0), failAfterUnits: 2, err: encErr}
+		return enc2, nil
+	})
+	var ms memWriteSeeker
+	w2 := NewWriter(&ms)
+	if err := w2.Start(ggau.Format{SampleRate: 48000, Channels: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.WriteBlock(ggau.Block{Samples: make([]float32, 3072)}); !errors.Is(err, encErr) {
+		t.Fatalf("WriteBlock err = %v, want %v", err, encErr)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close after encoder error: %v", err)
+	}
+	if !enc2.closed {
+		t.Fatal("encoder2 not closed")
+	}
+	r2, err := NewReader(bytes.NewReader(ms.buf))
+	if err != nil {
+		t.Fatalf("recovered MP4 unreadable: %v", err)
+	}
+	if n, known := r2.Frames(); !known || n == 0 {
+		t.Fatalf("recovered MP4 Frames = (%d, %v), want >0", n, known)
+	}
+}
+
+type failingFakeEncoder struct {
+	*fakeEncoder
+	emitted        int
+	failAfterUnits int
+	err            error
+}
+
+func (e *failingFakeEncoder) encode(pcm []float32, emit func(unit []byte) error) error {
+	return e.fakeEncoder.encode(pcm, func(u []byte) error {
+		if e.emitted >= e.failAfterUnits {
+			return e.err
+		}
+		e.emitted++
+		return emit(u)
+	})
 }
 
 type failWriter struct {
@@ -583,6 +629,16 @@ func TestPlatformAACEncodeADTSAndZeroFrames(t *testing.T) {
 	}
 	if len(empty.buf) == 0 {
 		t.Fatal("empty recording wrote 0 bytes")
+	}
+	r0, err := NewReader(bytes.NewReader(empty.buf))
+	if err != nil {
+		t.Fatalf("NewReader(empty m4a): %v", err)
+	}
+	if n, known := r0.Frames(); !known || n != 0 {
+		t.Fatalf("empty m4a Frames = (%d, %v), want (0, true)", n, known)
+	}
+	if got0 := decodeAll(t, r0); len(got0) != 0 {
+		t.Fatalf("empty m4a decoded %d samples, want 0", len(got0))
 	}
 }
 

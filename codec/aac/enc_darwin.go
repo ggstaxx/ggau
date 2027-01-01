@@ -24,12 +24,12 @@ const (
 	atFlagFloat  = 1 << 0
 	atFlagPacked = 1 << 3
 
-	atPropEncodeBitRate             = 'b'<<24 | 'r'<<16 | 'a'<<8 | 't'
-	atPropApplicableEncodeBitRates  = 'a'<<24 | 'e'<<16 | 'b'<<8 | 'r'
-	atPropCompressionMagicCookie    = 'c'<<24 | 'm'<<16 | 'g'<<8 | 'c'
-	atPropMaxOutputPacketSize       = 'x'<<24 | 'o'<<16 | 'p'<<8 | 's'
-	atPropPrimeInfo                 = 'p'<<24 | 'r'<<16 | 'i'<<8 | 'm'
-	atPropCurrentOutputStreamDesc   = 'a'<<24 | 'c'<<16 | 'o'<<8 | 'd'
+	atPropEncodeBitRate            = 'b'<<24 | 'r'<<16 | 'a'<<8 | 't'
+	atPropApplicableEncodeBitRates = 'a'<<24 | 'e'<<16 | 'b'<<8 | 'r'
+	atPropCompressionMagicCookie   = 'c'<<24 | 'm'<<16 | 'g'<<8 | 'c'
+	atPropMaxOutputPacketSize      = 'x'<<24 | 'o'<<16 | 'p'<<8 | 's'
+	atPropPrimeInfo                = 'p'<<24 | 'r'<<16 | 'i'<<8 | 'm'
+	atPropCurrentOutputStreamDesc  = 'a'<<24 | 'c'<<16 | 'o'<<8 | 'd'
 
 	// atErrNeedMore is a custom non-zero OSStatus returned from the input
 	// callback to pause AudioConverterFillComplexBuffer without triggering EOF
@@ -97,13 +97,13 @@ type atAPI struct {
 var loadAudioToolbox = sync.OnceValues(func() (*atAPI, error) {
 	lib, err := purego.Dlopen(frameworkAudioToolbox, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
-		return nil, fmt.Errorf("aac: open AudioToolbox: %w", err)
+		return nil, unsupported("open AudioToolbox: %v", err)
 	}
 	var api atAPI
 	bind := func(fptr any, name string) error {
 		sym, err := purego.Dlsym(lib, name)
 		if err != nil {
-			return fmt.Errorf("aac: AudioToolbox symbol %s: %w", name, err)
+			return unsupported("AudioToolbox symbol %s: %v", name, err)
 		}
 		purego.RegisterFunc(fptr, sym)
 		return nil
@@ -292,7 +292,8 @@ func (e *atEncoder) pickBitrate(want int) int {
 	if e.api.getPropInfo(e.conv, atPropApplicableEncodeBitRates, &size, &writable) != 0 || size == 0 {
 		return want
 	}
-	n := int(size) / int(unsafe.Sizeof(atValueRange{}))
+	elemSize := int(unsafe.Sizeof(atValueRange{}))
+	n := int(size) / elemSize
 	if n == 0 {
 		return want
 	}
@@ -300,10 +301,11 @@ func (e *atEncoder) pickBitrate(want int) int {
 	if e.api.getProp(e.conv, atPropApplicableEncodeBitRates, &size, unsafe.Pointer(&ranges[0])) != 0 {
 		return want
 	}
+	got := min(int(size)/elemSize, len(ranges))
 	best := 0
 	bestDist := math.MaxFloat64
 	w := float64(want)
-	for _, r := range ranges[:int(size)/int(unsafe.Sizeof(atValueRange{}))] {
+	for _, r := range ranges[:got] {
 		if r.max <= 0 {
 			continue
 		}
@@ -325,7 +327,7 @@ func (e *atEncoder) readASC(f ggau.Format) []byte {
 	if e.api.getPropInfo(e.conv, atPropCompressionMagicCookie, &size, &writable) == 0 && size > 0 {
 		cookie := make([]byte, size)
 		if e.api.getProp(e.conv, atPropCompressionMagicCookie, &size, unsafe.Pointer(&cookie[0])) == 0 {
-			if asc := decoderInfo(cookie[:size]); len(asc) > 0 {
+			if asc := decoderInfo(cookie[:min(int(size), len(cookie))]); len(asc) > 0 {
 				return append([]byte(nil), asc...)
 			}
 		}
@@ -390,12 +392,13 @@ func (e *atEncoder) pump(emit func(unit []byte) error) error {
 		}
 		st := e.api.fillComplex(e.conv, proc, e.handle, &numPkts, &abl, &desc)
 		if numPkts > 0 && desc.dataByteSize > 0 {
-			start := int(desc.startOffset)
-			end := start + int(desc.dataByteSize)
-			if start < 0 || end > len(e.outBuf) {
-				return fmt.Errorf("aac: AudioToolbox packet out of bounds (%d..%d)", start, end)
+			bufLen := int64(len(e.outBuf))
+			pktLen := int64(desc.dataByteSize)
+			if desc.startOffset < 0 || pktLen > bufLen || desc.startOffset > bufLen-pktLen {
+				return fmt.Errorf("aac: AudioToolbox packet out of bounds (%d+%d > %d)", desc.startOffset, pktLen, bufLen)
 			}
-			if err := emit(e.outBuf[start:end]); err != nil {
+			start := int(desc.startOffset)
+			if err := emit(e.outBuf[start : start+int(pktLen)]); err != nil {
 				return err
 			}
 		}

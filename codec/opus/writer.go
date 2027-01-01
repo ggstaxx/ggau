@@ -100,7 +100,7 @@ func (e *Writer) Start(f ggau.Format) error {
 		return fmt.Errorf("opus: %w", ggau.ErrFormat)
 	}
 	if e.bitrate < 0 || (e.bitrate > 0 && (e.bitrate < minBitrate || e.bitrate > maxBitrate)) {
-		return fmt.Errorf("opus: bitrate %d out of range [%d, %d]", e.bitrate, minBitrate, maxBitrate)
+		return invalid("bitrate %d out of range [%d, %d]", e.bitrate, minBitrate, maxBitrate)
 	}
 	bps := e.bitrate
 	if bps == 0 {
@@ -139,6 +139,7 @@ func (e *Writer) Start(f ggau.Format) error {
 	binary.LittleEndian.PutUint16(head[16:18], 0) // output gain = 0 dB
 	head[18] = 0                                  // channel mapping family 0
 	if err := e.writeSinglePage(flagFirst, 0, head[:]); err != nil {
+		e.state = writerClosed
 		return err
 	}
 
@@ -150,6 +151,7 @@ func (e *Writer) Start(f ggau.Format) error {
 	copy(tags[12:], vendor)
 	binary.LittleEndian.PutUint32(tags[12+len(vendor):], 0)
 	if err := e.writeSinglePage(0, 0, tags); err != nil {
+		e.state = writerClosed
 		return err
 	}
 
@@ -322,10 +324,10 @@ func (e *Writer) writePage(flags byte, granule int64, lacing, body []byte) error
 	copy(page[pageHeader:], lacing)
 	copy(page[pageHeader+len(lacing):], body)
 	binary.LittleEndian.PutUint32(page[22:26], checksum(page))
-	e.seq++
 	if _, err := e.w.Write(page); err != nil {
 		return fmt.Errorf("opus: write Ogg page: %w", err)
 	}
+	e.seq++
 	return nil
 }
 

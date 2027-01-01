@@ -499,7 +499,7 @@ func parseGapless(s string) *[3]int64 {
 // is how many there are in one.
 func (f *mp4) span(rate int, size int64) (first, end int64) {
 	all := int64(len(f.sizes)) * size
-	if g := f.gapless; g != nil && g[2] > 0 {
+	if g := f.gapless; g != nil && (g[2] > 0 || g[0]+g[1] > 0) {
 		// HE-AAC may count at half the rate. The number of units tells, which
 		// is also a check. In a short file both may fit: the one that leaves
 		// out less is right.
@@ -509,7 +509,7 @@ func (f *mp4) span(rate int, size int64) (first, end int64) {
 		}
 		told := f.told * size
 		for _, k := range scales {
-			if sum := k * (g[0] + g[1] + g[2]); sum <= told && sum > told-2*size && k*g[0] < all {
+			if sum := k * (g[0] + g[1] + g[2]); sum <= told && sum > told-2*size && k*g[0] <= all {
 				return k * g[0], min(k*(g[0]+g[2]), all)
 			}
 		}

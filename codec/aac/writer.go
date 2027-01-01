@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/ggstaxx/ggau"
 )
@@ -30,8 +31,8 @@ func As(c Container) Option { return func(w *Writer) { w.container = c } }
 
 // Bitrate sets the target bitrate in bits per second. The platform encoder may
 // round it to the nearest bitrate it supports for the given sample rate and
-// channel count. Zero uses a default (64 kbps for mono, 128 kbps for stereo at
-// 44.1/48 kHz).
+// channel count. Zero uses a default (64 kbps for mono, 128 kbps for stereo on
+// macOS; Windows Media Foundation supports 44.1/48 kHz at 96/128/160/192 kbps).
 func Bitrate(bps int) Option { return func(w *Writer) { w.bitrate = bps } }
 
 // SkipGaps leaves lost frames out, so the file is shorter than the time it
@@ -52,8 +53,12 @@ type muxer interface {
 
 // Writer encodes AAC-LC audio using the operating system's native encoder
 // (AudioToolbox on macOS, Media Foundation on Windows). It implements
-// ggau.Sink. On platforms without a supported system AAC encoder, Start returns
+// ggau.Sink. On Windows, Media Foundation accepts 44.1 kHz and 48 kHz inputs
+// only; on platforms without a supported system AAC encoder, Start returns
 // ErrUnsupported.
+//
+// For MP4 output, w must be an io.WriteSeeker not opened in append mode (use
+// As(ADTS) for append-only or non-seekable writers).
 type Writer struct {
 	w         io.Writer
 	container Container
@@ -65,6 +70,7 @@ type Writer struct {
 	mux    muxer
 	state  int
 	err    error
+	ioErr  bool
 
 	frames int64 // total input PCM frames accepted (including gap silence)
 	units  int64 // total AAC access units emitted
@@ -95,8 +101,8 @@ func (e *Writer) Start(f ggau.Format) error {
 	if e.container < Auto || e.container > ADTS {
 		return unsupported("container %d", e.container)
 	}
-	if e.bitrate < 0 {
-		return fmt.Errorf("aac: negative bitrate %d", e.bitrate)
+	if e.bitrate < 0 || int64(e.bitrate) > math.MaxUint32 {
+		return invalid("bitrate %d out of range", e.bitrate)
 	}
 	if !f.Valid() {
 		return fmt.Errorf("aac: %w", ggau.ErrFormat)
@@ -183,6 +189,7 @@ func (e *Writer) WriteBlock(b ggau.Block) error {
 
 func (e *Writer) emit(unit []byte) error {
 	if err := e.mux.writeUnit(unit); err != nil {
+		e.ioErr = true
 		return err
 	}
 	e.units++
@@ -249,6 +256,15 @@ func (e *Writer) Close() error {
 		}
 	}()
 	if e.err != nil {
+		// Best-effort container finalization for already-written units when the
+		// failure came from the encoder (not a broken output writer), so MP4
+		// recordings written up to the failure remain playable.
+		if !e.ioErr && e.units > 0 {
+			all := e.units * aacFrameSize
+			if err := e.mux.finish(0, 0, all); err != nil {
+				return fmt.Errorf("aac: complete file: %w", err)
+			}
+		}
 		return nil
 	}
 	leading, trailing, err := e.enc.flush(e.emit)

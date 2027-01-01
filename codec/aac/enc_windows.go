@@ -22,9 +22,9 @@ const (
 	clsctxInproc   = 1
 	regdbClassNone = 0x80040154
 
-	mfErrNotAccepting     = 0xC00D36B5
-	mfErrNeedMoreInput    = 0xC00D6D72
-	mfErrStreamChange     = 0xC00D6D61
+	mfErrNotAccepting  = 0xC00D36B5
+	mfErrNeedMoreInput = 0xC00D6D72
+	mfErrStreamChange  = 0xC00D6D61
 
 	mftMsgCommandDrain         = 0x00000001
 	mftMsgNotifyBeginStreaming = 0x10000000
@@ -42,30 +42,30 @@ var (
 	ole32DLL             = windows.NewLazySystemDLL("ole32.dll")
 	procCoCreateInstance = ole32DLL.NewProc("CoCreateInstance")
 
-	mfplatDLL                 = windows.NewLazySystemDLL("mfplat.dll")
-	procMFStartup             = mfplatDLL.NewProc("MFStartup")
-	procMFShutdown            = mfplatDLL.NewProc("MFShutdown")
-	procMFCreateMediaType     = mfplatDLL.NewProc("MFCreateMediaType")
-	procMFCreateSample        = mfplatDLL.NewProc("MFCreateSample")
-	procMFCreateMemoryBuffer  = mfplatDLL.NewProc("MFCreateMemoryBuffer")
+	mfplatDLL                = windows.NewLazySystemDLL("mfplat.dll")
+	procMFStartup            = mfplatDLL.NewProc("MFStartup")
+	procMFShutdown           = mfplatDLL.NewProc("MFShutdown")
+	procMFCreateMediaType    = mfplatDLL.NewProc("MFCreateMediaType")
+	procMFCreateSample       = mfplatDLL.NewProc("MFCreateSample")
+	procMFCreateMemoryBuffer = mfplatDLL.NewProc("MFCreateMemoryBuffer")
 )
 
 var (
 	clsidAACMFTEncoder = windows.GUID{Data1: 0x93af0c51, Data2: 0x2275, Data3: 0x45d2, Data4: [8]byte{0xa3, 0x5b, 0xf2, 0xba, 0x21, 0xca, 0xed, 0x00}}
 	iidIMFTransform    = windows.GUID{Data1: 0xbf94c121, Data2: 0x5b05, Data3: 0x4e6f, Data4: [8]byte{0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}}
 
-	mfMTMajorType            = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
-	mfMTSubtype              = windows.GUID{Data1: 0xf7e34c9a, Data2: 0x42e8, Data3: 0x4714, Data4: [8]byte{0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5}}
-	mfMediaTypeAudio         = windows.GUID{Data1: 0x73647561, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
-	mfAudioFormatPCM         = windows.GUID{Data1: 0x00000001, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
-	mfAudioFormatAAC         = windows.GUID{Data1: 0x00001610, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
-	mfMTAudioNumChannels     = windows.GUID{Data1: 0x37e48bf5, Data2: 0x645e, Data3: 0x4c5b, Data4: [8]byte{0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a}}
-	mfMTAudioSamplesPerSec   = windows.GUID{Data1: 0x5faeeae7, Data2: 0x0290, Data3: 0x4c31, Data4: [8]byte{0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba}}
-	mfMTAudioBitsPerSample   = windows.GUID{Data1: 0xf2deb57f, Data2: 0x40fa, Data3: 0x4764, Data4: [8]byte{0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69}}
-	mfMTAudioBlockAlignment  = windows.GUID{Data1: 0x322de230, Data2: 0x9eeb, Data3: 0x43bd, Data4: [8]byte{0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d}}
-	mfMTAudioAvgBytesPerSec  = windows.GUID{Data1: 0x1aab75c8, Data2: 0xcfef, Data3: 0x451c, Data4: [8]byte{0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31}}
-	mfMTAACPayloadType       = windows.GUID{Data1: 0xbfbabe79, Data2: 0x7434, Data3: 0x4d1c, Data4: [8]byte{0x94, 0xf0, 0x72, 0xa3, 0xb9, 0xe1, 0x71, 0x88}}
-	mfMTUserData             = windows.GUID{Data1: 0xb6bc765f, Data2: 0x4c3b, Data3: 0x40a4, Data4: [8]byte{0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d}}
+	mfMTMajorType           = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
+	mfMTSubtype             = windows.GUID{Data1: 0xf7e34c9a, Data2: 0x42e8, Data3: 0x4714, Data4: [8]byte{0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5}}
+	mfMediaTypeAudio        = windows.GUID{Data1: 0x73647561, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfAudioFormatPCM        = windows.GUID{Data1: 0x00000001, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfAudioFormatAAC        = windows.GUID{Data1: 0x00001610, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfMTAudioNumChannels    = windows.GUID{Data1: 0x37e48bf5, Data2: 0x645e, Data3: 0x4c5b, Data4: [8]byte{0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a}}
+	mfMTAudioSamplesPerSec  = windows.GUID{Data1: 0x5faeeae7, Data2: 0x0290, Data3: 0x4c31, Data4: [8]byte{0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba}}
+	mfMTAudioBitsPerSample  = windows.GUID{Data1: 0xf2deb57f, Data2: 0x40fa, Data3: 0x4764, Data4: [8]byte{0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69}}
+	mfMTAudioBlockAlignment = windows.GUID{Data1: 0x322de230, Data2: 0x9eeb, Data3: 0x43bd, Data4: [8]byte{0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d}}
+	mfMTAudioAvgBytesPerSec = windows.GUID{Data1: 0x1aab75c8, Data2: 0xcfef, Data3: 0x451c, Data4: [8]byte{0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31}}
+	mfMTAACPayloadType      = windows.GUID{Data1: 0xbfbabe79, Data2: 0x7434, Data3: 0x4d1c, Data4: [8]byte{0x94, 0xf0, 0x72, 0xa3, 0xb9, 0xe1, 0x71, 0x88}}
+	mfMTUserData            = windows.GUID{Data1: 0xb6bc765f, Data2: 0x4c3b, Data3: 0x40a4, Data4: [8]byte{0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d}}
 )
 
 type iUnknownVtbl struct {
@@ -137,29 +137,29 @@ type imfMediaBufferVtbl struct {
 
 type imfTransformVtbl struct {
 	iUnknownVtbl
-	GetStreamLimits          uintptr
-	GetStreamCount           uintptr
-	GetStreamIDs             uintptr
-	GetInputStreamInfo       uintptr
-	GetOutputStreamInfo      uintptr
-	GetAttributes            uintptr
-	GetInputStreamAttributes uintptr
+	GetStreamLimits           uintptr
+	GetStreamCount            uintptr
+	GetStreamIDs              uintptr
+	GetInputStreamInfo        uintptr
+	GetOutputStreamInfo       uintptr
+	GetAttributes             uintptr
+	GetInputStreamAttributes  uintptr
 	GetOutputStreamAttributes uintptr
-	DeleteInputStream        uintptr
-	AddInputStreams          uintptr
-	GetInputAvailableType    uintptr
-	GetOutputAvailableType   uintptr
-	SetInputType             uintptr
-	SetOutputType            uintptr
-	GetInputCurrentType      uintptr
-	GetOutputCurrentType     uintptr
-	GetInputStatus           uintptr
-	GetOutputStatus          uintptr
-	SetOutputBounds          uintptr
-	ProcessEvent             uintptr
-	ProcessMessage           uintptr
-	ProcessInput             uintptr
-	ProcessOutput            uintptr
+	DeleteInputStream         uintptr
+	AddInputStreams           uintptr
+	GetInputAvailableType     uintptr
+	GetOutputAvailableType    uintptr
+	SetInputType              uintptr
+	SetOutputType             uintptr
+	GetInputCurrentType       uintptr
+	GetOutputCurrentType      uintptr
+	GetInputStatus            uintptr
+	GetOutputStatus           uintptr
+	SetOutputBounds           uintptr
+	ProcessEvent              uintptr
+	ProcessMessage            uintptr
+	ProcessInput              uintptr
+	ProcessOutput             uintptr
 }
 
 type (
@@ -386,6 +386,7 @@ type mfEncoder struct {
 	outCopy      []byte
 
 	cmds   chan mfCmd
+	done   chan struct{}
 	closed bool
 }
 
@@ -405,16 +406,19 @@ func openPlatformEncoder(f ggau.Format, bitrate int) (packetEncoder, error) {
 		ch:   f.Channels,
 		bps:  mfBitrate(bitrate),
 		cmds: make(chan mfCmd),
+		done: make(chan struct{}),
 	}
 	ready := make(chan error, 1)
 	go e.runThread(f, ready)
 	if err := <-ready; err != nil {
+		<-e.done
 		return nil, err
 	}
 	return e, nil
 }
 
 func (e *mfEncoder) runThread(f ggau.Format, ready chan<- error) {
+	defer close(e.done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -552,15 +556,23 @@ func (e *mfEncoder) encode(pcm []float32, emit func(unit []byte) error) error {
 }
 
 func (e *mfEncoder) feedPCM(pcm []float32, emit func(unit []byte) error) error {
-	bytesLen := len(pcm) * 2
-	if cap(e.pcm16) < bytesLen {
-		e.pcm16 = make([]byte, bytesLen)
-	} else {
-		e.pcm16 = e.pcm16[:bytesLen]
+	const maxChunkFrames = 4096
+	chunkSamples := maxChunkFrames * e.ch
+	chunkBytes := chunkSamples * 2
+	if len(e.pcm16) < chunkBytes {
+		e.pcm16 = make([]byte, chunkBytes)
 	}
-	mix.Float32ToPCM16(e.pcm16, pcm)
-	e.fedFrames += int64(len(pcm) / e.ch)
-	return e.feedPCMBytes(e.pcm16, emit)
+	for len(pcm) > 0 {
+		n := min(len(pcm), chunkSamples)
+		raw := e.pcm16[:n*2]
+		mix.Float32ToPCM16(raw, pcm[:n])
+		e.fedFrames += int64(n / e.ch)
+		if err := e.feedPCMBytes(raw, emit); err != nil {
+			return err
+		}
+		pcm = pcm[n:]
+	}
+	return nil
 }
 
 func (e *mfEncoder) feedPCMBytes(raw []byte, emit func(unit []byte) error) error {
@@ -583,16 +595,21 @@ func (e *mfEncoder) feedPCMBytes(raw []byte, emit func(unit []byte) error) error
 				break
 			}
 			if uint32(hr) == mfErrNotAccepting {
-				if err := e.drainOutputs(emit); err != nil {
+				emitted, err := e.drainOutputs(emit)
+				if err != nil {
 					mfRelease(&sample)
 					return err
+				}
+				if emitted == 0 {
+					mfRelease(&sample)
+					return mfCheck("IMFTransform::ProcessInput", hr)
 				}
 				continue
 			}
 			mfRelease(&sample)
 			return mfCheck("IMFTransform::ProcessInput", hr)
 		}
-		if err := e.drainOutputs(emit); err != nil {
+		if _, err := e.drainOutputs(emit); err != nil {
 			return err
 		}
 	}
@@ -637,23 +654,24 @@ func (e *mfEncoder) makeInputSample(raw []byte) (*imfSample, error) {
 	return sample, nil
 }
 
-func (e *mfEncoder) drainOutputs(emit func(unit []byte) error) error {
+func (e *mfEncoder) drainOutputs(emit func(unit []byte) error) (int, error) {
+	emitted := 0
 	for {
 		var out mftOutputDataBuffer
 		if !e.provides {
 			sample, err := mfCreateSample()
 			if err != nil {
-				return err
+				return emitted, err
 			}
 			buf, err := mfCreateMemoryBuffer(e.outSize)
 			if err != nil {
 				mfRelease(&sample)
-				return err
+				return emitted, err
 			}
 			if err := sample.addBuffer(buf); err != nil {
 				mfRelease(&buf)
 				mfRelease(&sample)
-				return err
+				return emitted, err
 			}
 			mfRelease(&buf)
 			out.sample = sample
@@ -664,19 +682,11 @@ func (e *mfEncoder) drainOutputs(emit func(unit []byte) error) error {
 		mfRelease(&out.events)
 		if uint32(hr) == mfErrNeedMoreInput {
 			mfRelease(&out.sample)
-			return nil
-		}
-		if uint32(hr) == mfErrStreamChange {
-			mfRelease(&out.sample)
-			if info, err := e.mft.getOutputStreamInfo(); err == nil {
-				e.provides = info.flags&mftOutputProvidesSamples != 0
-				e.outSize = max(info.size, 4096)
-			}
-			continue
+			return emitted, nil
 		}
 		if int32(hr) < 0 {
 			mfRelease(&out.sample)
-			return mfCheck("IMFTransform::ProcessOutput", hr)
+			return emitted, mfCheck("IMFTransform::ProcessOutput", hr)
 		}
 		if out.sample == nil {
 			continue
@@ -684,8 +694,9 @@ func (e *mfEncoder) drainOutputs(emit func(unit []byte) error) error {
 		err := e.emitSample(out.sample, emit)
 		mfRelease(&out.sample)
 		if err != nil {
-			return err
+			return emitted, err
 		}
+		emitted++
 	}
 }
 
@@ -730,7 +741,8 @@ func (e *mfEncoder) flush(emit func(unit []byte) error) (leading, trailing int64
 		if err := e.mft.processMessage(mftMsgCommandDrain, 0); err != nil {
 			return err
 		}
-		return e.drainOutputs(emit)
+		_, err := e.drainOutputs(emit)
+		return err
 	})
 	if err != nil {
 		return 0, -1, err
@@ -746,4 +758,5 @@ func (e *mfEncoder) close() {
 	}
 	e.closed = true
 	close(e.cmds)
+	<-e.done
 }

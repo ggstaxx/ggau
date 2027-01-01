@@ -69,13 +69,17 @@ func (m *mp4Muxer) writeUnit(unit []byte) error {
 	if len(unit) == 0 {
 		return nil
 	}
-	if len(m.sizes)%mp4ChunkUnits == 0 {
-		m.chunks = append(m.chunks, mp4DataOff+m.written)
+	if len(m.sizes) >= maxUnits {
+		return unsupported("MP4 exceeds %d access units", maxUnits)
 	}
+	off := mp4DataOff + m.written
 	n, err := m.w.Write(unit)
 	m.written += int64(n)
 	if err != nil {
 		return fmt.Errorf("aac: write audio: %w", err)
+	}
+	if len(m.sizes)%mp4ChunkUnits == 0 {
+		m.chunks = append(m.chunks, off)
 	}
 	sz := uint32(len(unit))
 	m.sizes = append(m.sizes, sz)
@@ -108,6 +112,9 @@ func (m *mp4Muxer) finish(leading, trailing, frames int64) error {
 		if _, err := m.w.Write(hdr[:]); err != nil {
 			return err
 		}
+	}
+	if pos, err := m.w.Seek(0, io.SeekCurrent); err == nil && pos != m.base+mp4DataOff {
+		return invalid("MP4 writer did not patch header in place (opened for appending?)")
 	}
 
 	if _, err := m.w.Seek(m.base+mp4DataOff+m.written, io.SeekStart); err != nil {
@@ -186,7 +193,7 @@ func appendMvhd(dst []byte, timescale uint32, dur uint64) []byte {
 		b = binary.BigEndian.AppendUint16(b, 0x0100)     // volume 1.0
 		b = append(b, make([]byte, 10)...)               // reserved
 		b = appendUnityMatrix(b)
-		b = append(b, make([]byte, 24)...)     // pre_defined
+		b = append(b, make([]byte, 24)...)      // pre_defined
 		b = binary.BigEndian.AppendUint32(b, 2) // next_track_ID
 		return b
 	})
@@ -209,11 +216,11 @@ func appendTkhd(dst []byte, dur uint64) []byte {
 			b = binary.BigEndian.AppendUint32(b, 0)
 			b = binary.BigEndian.AppendUint64(b, dur)
 		}
-		b = append(b, make([]byte, 8)...)          // reserved
-		b = binary.BigEndian.AppendUint16(b, 0)    // layer
-		b = binary.BigEndian.AppendUint16(b, 0)    // alternate_group
+		b = append(b, make([]byte, 8)...)            // reserved
+		b = binary.BigEndian.AppendUint16(b, 0)      // layer
+		b = binary.BigEndian.AppendUint16(b, 0)      // alternate_group
 		b = binary.BigEndian.AppendUint16(b, 0x0100) // volume 1.0
-		b = binary.BigEndian.AppendUint16(b, 0)    // reserved
+		b = binary.BigEndian.AppendUint16(b, 0)      // reserved
 		b = appendUnityMatrix(b)
 		b = binary.BigEndian.AppendUint32(b, 0) // width
 		b = binary.BigEndian.AppendUint32(b, 0) // height
@@ -291,13 +298,17 @@ func (m *mp4Muxer) appendStsd(dst []byte, maxBitrate, avgBitrate uint32) []byte 
 		b = append(b, 0, 0, 0, 0)
 		b = binary.BigEndian.AppendUint32(b, 1)
 		return appendBox(b, "mp4a", func(b []byte) []byte {
-			b = append(b, make([]byte, 6)...) // reserved
+			b = append(b, make([]byte, 6)...)       // reserved
 			b = binary.BigEndian.AppendUint16(b, 1) // data_reference_index
 			b = append(b, make([]byte, 8)...)       // reserved
 			b = binary.BigEndian.AppendUint16(b, uint16(m.format.Channels))
 			b = binary.BigEndian.AppendUint16(b, 16) // samplesize
 			b = binary.BigEndian.AppendUint32(b, 0)  // pre_defined + reserved
-			b = binary.BigEndian.AppendUint32(b, uint32(m.format.SampleRate)<<16)
+			var sr16 uint32
+			if m.format.SampleRate <= math.MaxUint16 {
+				sr16 = uint32(m.format.SampleRate) << 16
+			}
+			b = binary.BigEndian.AppendUint32(b, sr16)
 			return appendEsds(b, m.asc, maxBitrate, avgBitrate)
 		})
 	})
