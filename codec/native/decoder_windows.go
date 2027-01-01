@@ -30,9 +30,13 @@ const (
 	mfFlagEndOfStream        = 0x00000002
 	mfFlagCurrentTypeChanged = 0x00000020
 
+	vtUI4 = 19
 	vtI8  = 20
 	vtUI8 = 21
 
+	mfMediaSourceCanSeek = 0x00000002
+
+	mfErrInvalidRequest        = 0xC00D36B2
 	mfErrUnsupportedByteStream = 0xC00D36C4
 	mfErrInvalidMediaType      = 0xC00D36B4
 	mfErrNoAudioStream         = 0xC00D36B3
@@ -68,6 +72,7 @@ var (
 	mfMTAudioBitsPerSample = windows.GUID{Data1: 0xf2deb57f, Data2: 0x40fa, Data3: 0x4764, Data4: [8]byte{0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69}}
 	mfPDDuration           = windows.GUID{Data1: 0x6c990d33, Data2: 0xbb8e, Data3: 0x477a, Data4: [8]byte{0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a}}
 	mfByteStreamOriginName = windows.GUID{Data1: 0xfc358288, Data2: 0x3cb6, Data3: 0x460c, Data4: [8]byte{0xa4, 0x24, 0xb6, 0x68, 0x12, 0x60, 0x37, 0x5a}}
+	mfSourceReaderChars    = windows.GUID{Data1: 0x6d23f5c8, Data2: 0xc5d7, Data3: 0x4a9b, Data4: [8]byte{0x99, 0x71, 0x5d, 0x11, 0xf8, 0xbc, 0xa8, 0x80}}
 )
 
 type propVariant struct {
@@ -80,6 +85,13 @@ type propVariant struct {
 func (p *propVariant) setInt64(v int64) {
 	p.vt = vtI8
 	*(*int64)(unsafe.Pointer(&p.value[0])) = v
+}
+
+func (p *propVariant) uint32Val() (uint32, bool) {
+	if p.vt != vtUI4 {
+		return 0, false
+	}
+	return *(*uint32)(unsafe.Pointer(&p.value[0])), true
 }
 
 func (p *propVariant) uint64Val() (uint64, bool) {
@@ -259,11 +271,19 @@ func (sr *imfSourceReader) getCurrentMediaType(stream uint32) (*imfMediaType, er
 	return mt, mfErr("IMFSourceReader::GetCurrentMediaType", r)
 }
 
+func (sr *imfSourceReader) flush(stream uint32) error {
+	r, _, _ := syscall.SyscallN(sr.vtbl.Flush, uintptr(unsafe.Pointer(sr)), uintptr(stream))
+	return mfErr("IMFSourceReader::Flush", r)
+}
+
 func (sr *imfSourceReader) setCurrentPosition(hns int64) error {
 	var pv propVariant
 	pv.setInt64(hns)
 	r, _, _ := syscall.SyscallN(sr.vtbl.SetCurrentPosition, uintptr(unsafe.Pointer(sr)),
 		uintptr(unsafe.Pointer(&guidNull)), uintptr(unsafe.Pointer(&pv)))
+	if uint32(r) == mfErrInvalidRequest {
+		return unsupported("Media Foundation source cannot seek")
+	}
 	return mfErr("IMFSourceReader::SetCurrentPosition", r)
 }
 
@@ -319,6 +339,7 @@ type winDecoder struct {
 	fmt       ggau.Format
 	inCh      int
 	isFloat   bool
+	seekOK    bool
 	mix       [][2]float32
 	total     int64 // -1 if unknown
 	pending   []float32
@@ -514,6 +535,13 @@ func (d *winDecoder) configure() error {
 		}
 		pv.clear()
 	}
+	d.seekOK = true
+	if pv, err := d.sr.getPresentationAttribute(mfStreamMediaSource, &mfSourceReaderChars); err == nil {
+		if chars, ok := pv.uint32Val(); ok {
+			d.seekOK = chars&mfMediaSourceCanSeek != 0
+		}
+		pv.clear()
+	}
 	return nil
 }
 
@@ -583,7 +611,7 @@ func (d *winDecoder) do(fn func() error) error {
 
 func (d *winDecoder) format() ggau.Format   { return d.fmt }
 func (d *winDecoder) frames() (int64, bool) { return max(0, d.total), d.total >= 0 }
-func (d *winDecoder) canSeek() bool         { return true }
+func (d *winDecoder) canSeek() bool         { return d.seekOK }
 
 func (d *winDecoder) read(dst []float32) (int, error) {
 	var wrote int
@@ -717,6 +745,7 @@ func (d *winDecoder) unpackSample(sample *imfSample, tsHns int64) error {
 func (d *winDecoder) seek(frame int64) error {
 	return d.do(func() error {
 		d.pending = d.pending[:0]
+		_ = d.sr.flush(mfStreamFirstAudio)
 		hns := frame * 10_000_000 / int64(d.fmt.SampleRate)
 		if err := d.sr.setCurrentPosition(hns); err != nil {
 			return err

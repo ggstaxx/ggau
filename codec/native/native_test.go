@@ -289,7 +289,7 @@ func TestNativeDecodeCommonFormats(t *testing.T) {
 		{"m4a_surround_6ch", "codec/aac/testdata/surround.m4a", 48000, 2, false},
 		{"adts_stereo", "codec/aac/testdata/stereo.aac", 44100, 2, false},
 		{"adts_he", "codec/aac/testdata/he.aac", 44100, 2, false},
-		{"adts_hev2", "codec/aac/testdata/hev2.aac", 44100, 2, false},
+		{"adts_hev2", "codec/aac/testdata/hev2.aac", 44100, 2, true},
 		{"mp3_stereo", "codec/mp3/testdata/stereo.mp3", 48000, 2, false},
 		{"mp3_mono", "codec/mp3/testdata/mono.mp3", 44100, 1, false},
 		{"flac_stereo24", "codec/flac/testdata/stereo24.flac", 48000, 2, false},
@@ -328,27 +328,32 @@ func TestNativeDecodeCommonFormats(t *testing.T) {
 				t.Fatal("Open decoded 0 samples")
 			}
 
-			// Verify mid-file SeekFrame.
+			// Verify mid-file SeekFrame when the OS source supports seeking.
 			totalFrames := int64(len(pcmFile) / c.wantCh)
-			if totalFrames >= 4096 {
+			if rFile.CanSeek() && totalFrames >= 4096 {
 				target := totalFrames / 2
-				if err := rFile.SeekFrame(context.Background(), target); err != nil {
+				err := rFile.SeekFrame(context.Background(), target)
+				if errors.Is(err, ErrUnsupported) {
+					// Some OS demuxers (e.g. Windows FLAC without SEEKTABLE)
+					// reject seeking only at seek time.
+				} else if err != nil {
 					t.Fatalf("SeekFrame(%d): %v", target, err)
-				}
-				tail := readAllSource(t, rFile)
-				if len(tail) == 0 {
-					t.Fatal("SeekFrame decoded 0 samples")
-				}
-				// Seeking should land close to the target length (compressed OS
-				// decoders can differ by a small priming/packet margin).
-				wantTailFrames := totalFrames - target
-				gotTailFrames := int64(len(tail) / c.wantCh)
-				diff := gotTailFrames - wantTailFrames
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff > 4096 {
-					t.Fatalf("SeekFrame(%d): got %d tail frames, want ~%d", target, gotTailFrames, wantTailFrames)
+				} else {
+					tail := readAllSource(t, rFile)
+					if len(tail) == 0 {
+						t.Fatal("SeekFrame decoded 0 samples")
+					}
+					// Seeking should land close to the target length (compressed OS
+					// decoders can differ by a small priming/packet margin).
+					wantTailFrames := totalFrames - target
+					gotTailFrames := int64(len(tail) / c.wantCh)
+					diff := gotTailFrames - wantTailFrames
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff > 4096 {
+						t.Fatalf("SeekFrame(%d): got %d tail frames, want ~%d", target, gotTailFrames, wantTailFrames)
+					}
 				}
 			}
 
