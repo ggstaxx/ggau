@@ -1,6 +1,7 @@
-// Package opus decodes Ogg Opus audio files (RFC 7845). A Reader implements
-// ggau.Source, ggau.Seeker and ggau.Sized. It mixes files of 3 to 8 channels to
-// two, and of files joined into one it reads the first.
+// Package opus reads and writes Ogg Opus audio files (RFC 7845). A Reader
+// implements ggau.Source, ggau.Seeker and ggau.Sized; it mixes files of 3 to 8
+// channels to two, and of files joined into one it reads the first. A Writer
+// implements ggau.Sink in pure Go.
 package opus
 
 import (
